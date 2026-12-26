@@ -6,6 +6,7 @@ services:
     region: frankfurt
     buildCommand: npm install && npm run build
     startCommand: node dist/index.js
+    healthCheckPath: /api/health
     envVars:
       - key: PORT
         value: 10000

@@ -28,7 +28,7 @@ const DEFAULT_THEME_KEYWORDS: Record<string, string[]> = {
 };
 
 const MAX_PDF_PAGES_TO_PARSE = 2;
-const GEMINI_MULTIMODAL_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.8-flash'] as const;
+const GEMINI_MULTIMODAL_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'] as const;
 const geminiCooldownUntilMs = new Map<string, number>();
 
 async function extractPdfText(buffer: Buffer): Promise<string> {

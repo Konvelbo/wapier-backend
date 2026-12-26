@@ -6,6 +6,7 @@ import { ENV } from '../config/env';
 import { AuthenticatedRequest, requireClerkUser } from '../middleware/clerkAuth';
 import { classifyWhatsAppDocument, slugifyText } from '../services/ai/classifier';
 import { Store } from '../services/db/store';
+import { cachePdfExtractedText, extractFullPdfTextFromBuffer } from '../services/study/studyService';
 import { isValidPdfBuffer } from '../services/whatsapp/mediaExtractor';
 import {
   buildTranscript,
@@ -159,6 +160,10 @@ filesRouter.post('/import', async (req: AuthenticatedRequest, res: Response) => 
       tempPath,
       receivedAtMs: now,
     });
+
+    void extractFullPdfTextFromBuffer(buffer)
+      .then((txt) => (txt ? cachePdfExtractedText(saved.id, userId, txt) : undefined))
+      .catch(() => {});
 
     res.status(201).json({ file: serializeFileRecord(saved) });
   } catch (err) {

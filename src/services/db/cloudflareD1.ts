@@ -203,6 +203,46 @@ export const CloudflareD1 = {
       CREATE INDEX IF NOT EXISTS idx_wapier_files_user_msg
       ON wapier_files(user_id, wa_message_id);
     `);
+
+    await CloudflareD1.query(`
+      CREATE TABLE IF NOT EXISTS wapier_wa_auth (
+        user_id TEXT NOT NULL,
+        key_id TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, key_id)
+      );
+    `);
+
+    await CloudflareD1.query(`
+      CREATE TABLE IF NOT EXISTS wapier_pdf_texts (
+        file_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        extracted_text TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    await CloudflareD1.query(`
+      CREATE TABLE IF NOT EXISTS wapier_study_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        source_file_ids TEXT NOT NULL,
+        source_file_names TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        reference_url TEXT,
+        session_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+    `);
+
+    await CloudflareD1.query(`
+      CREATE INDEX IF NOT EXISTS idx_wapier_study_user
+      ON wapier_study_sessions(user_id, updated_at_ms DESC);
+    `);
   },
 
   async loadAllState(): Promise<{

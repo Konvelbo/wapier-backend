@@ -4,6 +4,7 @@ import Groq from 'groq-sdk';
 
 import { ENV } from '../../config/env';
 import { StoredFileRecord } from '../../types/models';
+import { cachePdfExtractedText, getCachedPdfText } from '../study/studyService';
 
 // `pdf-parse/lib/pdf-parse.js` évite le mode debug de l'index du paquet (lecture d'un PDF de test).
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -76,8 +77,8 @@ const MAX_OCR_BYTES = 15 * 1024 * 1024;
 const TRANSLATION_BATCH_SIZE = 8;
 const CACHE_MAX_ENTRIES = 60;
 
-const GEMINI_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.8-flash'] as const;
-const GROQ_MODEL = 'openai/gpt-oss-120b';
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'] as const;
+const GROQ_MODEL = 'llama-3.3-70b-versatile';
 
 const LANGUAGE_NAMES: Record<TranscriptLanguage, string> = {
   fr: 'français',
@@ -336,9 +337,8 @@ async function askOpenRouter(prompt: string): Promise<Record<string, unknown> | 
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: 'openai/gpt-oss-120b',
+        model: 'openrouter/free',
         messages: [{ role: 'user', content: prompt }],
-        response_format: { type: 'json_object' },
       }),
     });
     const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
@@ -457,7 +457,11 @@ async function extractBaseTranscript(record: StoredFileRecord): Promise<BaseTran
   if (buffer) {
     try {
       const parsed = await pdfParse(buffer, { max: MAX_PAGES_TO_PARSE });
-      paragraphs = structureRawText(String(parsed.text || ''));
+      const rawText = String(parsed.text || '');
+      if (rawText.trim().length >= 30) {
+        void cachePdfExtractedText(record.id, record.userId, rawText).catch(() => {});
+      }
+      paragraphs = structureRawText(rawText);
     } catch {
       paragraphs = [];
     }
@@ -469,6 +473,12 @@ async function extractBaseTranscript(record: StoredFileRecord): Promise<BaseTran
         paragraphs = ocr;
         extraction = 'ocr';
       }
+    }
+  } else {
+    // Repli depuis le cache texte Cloudflare D1 (utile après un redémarrage du disque éphémère HF)
+    const cachedText = await getCachedPdfText(record.id, record.userId);
+    if (cachedText) {
+      paragraphs = structureRawText(cachedText);
     }
   }
 

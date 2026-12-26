@@ -1,15 +1,14 @@
 # Wapier Backend
 
-API backend Node.js / Express pour l'application **Wapier** (Coffre de cours WhatsApp & Transcription Vocale IA).
+Backend Node.js/Express pour **Wapier** (prêt pour **Render** via `render.yaml`) :
 
-## Fonctionnalités
+- Synchronisation et tri IA des PDF WhatsApp (Baileys + **sessions persistantes dans Cloudflare D1** pour survivre aux redémarrages/veilles de Render)
+- Cache texte PDF dans Cloudflare D1 + transcription audio multilingue
+- Module **Révision IA** (`/api/study/*`) : vérification des chapitres, plan de révision, exercices interactifs (QCM & ouverts), correction IA et fiche PDF téléchargeable
+- Cascade IA 100 % gratuite : **Groq → Gemini Flash → Cloudflare Workers AI → OpenRouter `:free`**
 
-- **Authentification Clerk** (Webhooks, Sessions & Tickets de connexion).
-- **Intégration Baileys WhatsApp** (Pairing code sécurisé à 8 chiffres, écoute et téléchargement de documents PDF).
-- **Classification IA** (Google Gemini & Groq / OpenRouter pour l'extraction de texte et le tri thématique automatique).
-- **Transcription Vocale & Traduction** (Découpage karaoké et traduction instantanée en 7 langues).
-- **Base de données Cloudflare D1** (Stockage et synchronisation cloud 100% sans perte).
+## Déploiement sur Render
 
-## Déploiement Cloud (Render)
-
-Ce dépôt est configuré pour un déploiement instantané sur [Render](https://render.com) via le fichier `render.yaml` et son `Dockerfile`.
+1. Connectez le dépôt privé `Konvelbo/wapier-backend` sur [dashboard.render.com](https://dashboard.render.com) (Blueprint `render.yaml` ou Web Service Node).
+2. Configurez les variables d'environnement secrètes listées dans `.env.example` (`CLERK_*`, `CLOUDFLARE_*`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`).
+3. Vérifiez `GET /api/health` → `{ "status": "ok", "studyEnabled": true }`.

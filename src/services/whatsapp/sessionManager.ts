@@ -20,7 +20,15 @@ import {
   WhatsAppStatus,
 } from '../../types/models';
 import { classifyWhatsAppDocument, slugifyText } from '../ai/classifier';
+import { CloudflareD1 } from '../db/cloudflareD1';
 import { Store } from '../db/store';
+import { cachePdfExtractedText, extractFullPdfTextFromBuffer } from '../study/studyService';
+import {
+  hasStoredD1Auth,
+  listUsersWithStoredD1Auth,
+  useD1AuthState,
+  wipeD1AuthState,
+} from './d1AuthState';
 import { downloadMediaBufferSafe } from './mediaExtractor';
 import { MediaIndex } from './mediaIndex';
 
@@ -92,18 +100,47 @@ class WhatsAppSessionManager {
     return (rawPhone || '').replace(/\D/g, '');
   }
 
+  private pendingD1RestoreChecks = new Set<string>();
+
+  /**
+   * Reconnecte automatiquement au démarrage tous les utilisateurs dont la session WhatsApp
+   * est sauvegardée dans Cloudflare D1 (indispensable sur un disque éphémère comme Hugging Face).
+   */
+  public async restorePersistedSessions(): Promise<void> {
+    const userIds = await listUsersWithStoredD1Auth();
+    if (userIds.length === 0) return;
+    console.log(`[WhatsApp/D1Auth] Restauration automatique de ${userIds.length} session(s)...`);
+    for (const userId of userIds) {
+      const runtime = this.getOrCreateRuntime(userId);
+      if (runtime.status === 'disconnected' && !runtime.sock) {
+        void this.startSocket(userId, null).catch((err) => {
+          console.warn(`[WhatsApp/Restore/${userId}]`, (err as Error).message);
+        });
+      }
+    }
+  }
+
   public getStatus(userId: string) {
     const runtime = this.getOrCreateRuntime(userId);
     const saved = Store.getUserSettings(userId);
 
-    // Si des clés existent sur disque mais que la session n'a pas encore été relancée au démarrage
+    // Si des clés existent sur disque ou dans Cloudflare D1 mais que la session n'est pas encore relancée
     const authDir = this.getSessionFolder(userId);
-    if (
-      runtime.status === 'disconnected' &&
-      !runtime.sock &&
-      fs.existsSync(path.join(authDir, 'creds.json'))
-    ) {
-      void this.startSocket(userId, null);
+    if (runtime.status === 'disconnected' && !runtime.sock) {
+      if (fs.existsSync(path.join(authDir, 'creds.json'))) {
+        void this.startSocket(userId, null);
+      } else if (CloudflareD1.isConfigured() && !this.pendingD1RestoreChecks.has(userId)) {
+        this.pendingD1RestoreChecks.add(userId);
+        void hasStoredD1Auth(userId)
+          .then((exists) => {
+            if (exists && runtime.status === 'disconnected' && !runtime.sock) {
+              void this.startSocket(userId, null);
+            }
+          })
+          .finally(() => {
+            setTimeout(() => this.pendingD1RestoreChecks.delete(userId), 30000);
+          });
+      }
     }
 
     return {
@@ -157,7 +194,9 @@ class WhatsAppSessionManager {
 
     const authDir = this.getSessionFolder(userId);
     fs.mkdirSync(authDir, { recursive: true });
-    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    const { state, saveCreds } = CloudflareD1.isConfigured()
+      ? await useD1AuthState(userId)
+      : await useMultiFileAuthState(authDir);
 
     runtime.status = phoneForPairing ? 'pairing' : 'connecting';
 
@@ -559,7 +598,7 @@ class WhatsAppSessionManager {
 
       fs.writeFileSync(tempPath, buffer);
 
-      await Store.saveClassifiedFile(
+      const savedFile = await Store.saveClassifiedFile(
         {
           userId,
           waMessageId: env.messageId,
@@ -577,6 +616,10 @@ class WhatsAppSessionManager {
         { flushImmediate: false },
       );
 
+      void extractFullPdfTextFromBuffer(buffer)
+        .then((txt) => (txt ? cachePdfExtractedText(savedFile.id, userId, txt) : undefined))
+        .catch(() => {});
+
       runtime.progress.classified += 1;
       runtime.progress.lastFileTitle = finalFileName;
     } finally {
@@ -591,6 +634,7 @@ class WhatsAppSessionManager {
         fs.rmSync(authDir, { recursive: true, force: true });
       } catch (_) {}
     }
+    void wipeD1AuthState(userId);
   }
 
   public async disconnect(userId: string, clearIndex = false): Promise<void> {

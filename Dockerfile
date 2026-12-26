@@ -13,15 +13,17 @@ FROM node:20-slim AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
+ENV PORT=10000
 
 COPY package*.json ./
 RUN npm install --omit=dev
 
 COPY --from=builder /app/dist ./dist
 
-# Create runtime directories for sessions and temp files
-RUN mkdir -p .sessions .temp_files data
+# Runtime directories for temporary PDFs and local fallback sessions
+RUN mkdir -p .sessions .temp_files data && \
+    chmod -R 775 .sessions .temp_files data
 
-EXPOSE 4000
+EXPOSE 10000
 
 CMD ["node", "dist/index.js"]
