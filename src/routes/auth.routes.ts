@@ -1,5 +1,6 @@
 import crypto from 'crypto';
-import { Router } from 'express';
+import { Response, Router } from 'express';
+import { AuthenticatedRequest, requireClerkUser } from '../middleware/clerkAuth';
 import { hashPassword, verifyPassword } from '../services/auth/password';
 import { CloudflareD1 } from '../services/db/cloudflareD1';
 import { Store } from '../services/db/store';
@@ -159,4 +160,32 @@ authRouter.get('/check-email', (req, res) => {
     exists: Boolean(existing),
     userId: existing?.userId || null,
   });
+});
+
+/**
+ * GET /api/auth/profile
+ * Renvoie le profil d'activité / études de l'utilisateur connecté (Cloudflare D1).
+ */
+authRouter.get('/profile', requireClerkUser, (req: AuthenticatedRequest, res: Response) => {
+  const userId = req.userId!;
+  res.json(Store.getUserProfile(userId));
+});
+
+/**
+ * PATCH /api/auth/profile
+ * Enregistre l'activité exercée et, pour les étudiants, la filière et l'année d'étude.
+ */
+authRouter.patch('/profile', requireClerkUser, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const { activity, studyField, studyYear } = req.body || {};
+    const saved = await Store.upsertUserProfile(userId, {
+      activity: typeof activity === 'string' ? activity : null,
+      studyField: typeof studyField === 'string' ? studyField : null,
+      studyYear: typeof studyYear === 'string' ? studyYear : null,
+    });
+    res.json({ ok: true, ...saved });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
 });

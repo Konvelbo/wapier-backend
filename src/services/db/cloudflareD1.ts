@@ -11,6 +11,9 @@ export interface D1UserRow {
   email: string | null;
   password_hash: string | null;
   name: string | null;
+  activity: string | null;
+  study_field: string | null;
+  study_year: string | null;
   wa_phone: string | null;
   sync_start_ms: number | null;
   sync_end_ms: number | null;
@@ -143,6 +146,21 @@ export const CloudflareD1 = {
     }
     try {
       await CloudflareD1.query(`ALTER TABLE wapier_users ADD COLUMN name TEXT;`);
+    } catch {
+      // Ignorer si la colonne existe déjà
+    }
+    try {
+      await CloudflareD1.query(`ALTER TABLE wapier_users ADD COLUMN activity TEXT;`);
+    } catch {
+      // Ignorer si la colonne existe déjà
+    }
+    try {
+      await CloudflareD1.query(`ALTER TABLE wapier_users ADD COLUMN study_field TEXT;`);
+    } catch {
+      // Ignorer si la colonne existe déjà
+    }
+    try {
+      await CloudflareD1.query(`ALTER TABLE wapier_users ADD COLUMN study_year TEXT;`);
     } catch {
       // Ignorer si la colonne existe déjà
     }

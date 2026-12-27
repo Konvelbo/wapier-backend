@@ -17,6 +17,9 @@ interface UserSettingsRecord {
   email?: string | null;
   passwordHash?: string | null;
   name?: string | null;
+  activity?: string | null;
+  studyField?: string | null;
+  studyYear?: string | null;
 }
 
 interface SourceCacheEntry {
@@ -161,6 +164,9 @@ class CloudflareBackedStore {
         email: u.email || null,
         passwordHash: u.password_hash || null,
         name: u.name || null,
+        activity: u.activity || null,
+        studyField: u.study_field || null,
+        studyYear: u.study_year || null,
         waPhone: u.wa_phone,
         filter:
           u.sync_start_ms !== null && u.sync_start_ms !== undefined
@@ -267,12 +273,15 @@ class CloudflareBackedStore {
     if (!CloudflareD1.isConfigured()) return;
     const s = this.getOrCreateUserSettings(userId);
     await CloudflareD1.query(
-      `INSERT INTO wapier_users (user_id, email, password_hash, name, wa_phone, sync_start_ms, sync_end_ms, live_mode, device_folder_uri, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO wapier_users (user_id, email, password_hash, name, activity, study_field, study_year, wa_phone, sync_start_ms, sync_end_ms, live_mode, device_folder_uri, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          email = COALESCE(excluded.email, wapier_users.email),
          password_hash = COALESCE(excluded.password_hash, wapier_users.password_hash),
          name = COALESCE(excluded.name, wapier_users.name),
+         activity = excluded.activity,
+         study_field = excluded.study_field,
+         study_year = excluded.study_year,
          wa_phone = COALESCE(excluded.wa_phone, wapier_users.wa_phone),
          sync_start_ms = excluded.sync_start_ms,
          sync_end_ms = excluded.sync_end_ms,
@@ -284,6 +293,9 @@ class CloudflareBackedStore {
         s.email || null,
         s.passwordHash || null,
         s.name || null,
+        s.activity || null,
+        s.studyField || null,
+        s.studyYear || null,
         s.waPhone,
         s.filter ? s.filter.startDateMs : null,
         s.filter ? s.filter.endDateMs : null,
@@ -292,6 +304,47 @@ class CloudflareBackedStore {
         Date.now(),
       ],
     );
+  }
+
+  public getUserProfile(userId: string): {
+    activity: string | null;
+    studyField: string | null;
+    studyYear: string | null;
+  } {
+    const s = this.getOrCreateUserSettings(userId);
+    return {
+      activity: s.activity || null,
+      studyField: s.studyField || null,
+      studyYear: s.studyYear || null,
+    };
+  }
+
+  public async upsertUserProfile(
+    userId: string,
+    payload: {
+      activity: string | null;
+      studyField?: string | null;
+      studyYear?: string | null;
+    },
+  ): Promise<{
+    activity: string | null;
+    studyField: string | null;
+    studyYear: string | null;
+  }> {
+    const s = this.getOrCreateUserSettings(userId);
+    const cleanActivity = payload.activity ? payload.activity.trim().slice(0, 80) : null;
+    const isStudent = cleanActivity === 'student';
+    s.activity = cleanActivity;
+    s.studyField =
+      isStudent && payload.studyField ? payload.studyField.trim().slice(0, 120) : null;
+    s.studyYear =
+      isStudent && payload.studyYear ? payload.studyYear.trim().slice(0, 60) : null;
+    await this.persistUserSettingsToD1(userId);
+    return {
+      activity: s.activity,
+      studyField: s.studyField,
+      studyYear: s.studyYear,
+    };
   }
 
   public getUserByEmail(email: string): {
