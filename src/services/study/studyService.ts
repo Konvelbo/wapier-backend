@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
 
-import { generateFreeJson } from '../ai/freeLlm';
+import { generateFreeJson, MultimodalImagePart } from '../ai/freeLlm';
 import { CloudflareD1 } from '../db/cloudflareD1';
 import { Store } from '../db/store';
 import { isValidPdfBuffer } from '../whatsapp/mediaExtractor';
@@ -66,6 +66,7 @@ export interface StudySession {
   difficulty: StudyDifficulty;
   sourceFileIds: string[];
   sourceFileNames: string[];
+  sourceImageCount?: number;
   instructions: string;
   referenceUrl: string | null;
   referenceExcerptUsed: boolean;
@@ -407,6 +408,7 @@ export interface GenerateStudyInput {
   userId: string;
   fileIds?: string[];
   uploadedPdfs?: Array<{ fileName: string; base64Content: string }>;
+  noteImages?: Array<{ fileName?: string; mimeType?: string; base64Content: string }>;
   instructions?: string;
   referenceUrl?: string | null;
   language?: 'fr' | 'en';
@@ -477,17 +479,31 @@ export async function generateStudySession(input: GenerateStudyInput): Promise<S
     }
   }
 
-  // 3. Extraire le contenu du lien de référence (ex. programme / cours / PDF en ligne)
+  // 3. Préparer les photos de cours / notes personnelles (appareil photo ou galerie)
+  const validImages: MultimodalImagePart[] = [];
+  const rawImages = Array.isArray(input.noteImages) ? input.noteImages.slice(0, 6) : [];
+  for (let i = 0; i < rawImages.length; i++) {
+    const img = rawImages[i];
+    if (!img?.base64Content || typeof img.base64Content !== 'string') continue;
+    const cleanBase64 = img.base64Content.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
+    if (!cleanBase64 || cleanBase64.length > 7 * 1024 * 1024) continue;
+    const mime =
+      img.mimeType && img.mimeType.startsWith('image/') ? img.mimeType : 'image/jpeg';
+    validImages.push({ mimeType: mime, base64Data: cleanBase64 });
+    sourceFileNames.push(img.fileName?.trim() || `Photo_note_${i + 1}.jpg`);
+  }
+
+  // 4. Extraire le contenu du lien de référence (ex. programme / cours / PDF en ligne)
   let referenceText = '';
   if (referenceUrl) {
     referenceText = await fetchReferenceUrlContent(referenceUrl);
   }
 
-  if (courseSections.length === 0 && !referenceText && instructions.length < 15) {
+  if (courseSections.length === 0 && validImages.length === 0 && !referenceText && instructions.length < 15) {
     throw new Error(
       language === 'en'
-        ? 'Select at least one PDF course (or provide a valid PDF link / chapter list) to build your revision plan.'
-        : 'Sélectionnez au moins un cours PDF (ou fournissez un lien / une liste de chapitres) pour générer votre plan de révision.',
+        ? 'Select at least one PDF course, attach note photos, or provide a chapter list to build your revision plan.'
+        : 'Sélectionnez au moins un PDF, ajoutez des photos de notes ou indiquez vos chapitres pour générer votre révision.',
     );
   }
 
@@ -565,6 +581,9 @@ Required JSON schema:
         }`
       : '',
     combinedCourseText ? `CONTENU DES COURS PDF :\n${combinedCourseText}` : '',
+    validImages.length > 0
+      ? `PHOTOS DE COURS / NOTES MANUSCRITES JOINTES : ${validImages.length} image(s) jointe(s) à ce message. Lis attentivement chaque page manuscrite, schéma, tableau ou formule présente sur ces photos et combine-les avec les cours PDF ci-dessus.`
+      : '',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -573,6 +592,7 @@ Required JSON schema:
   const llmResult = await generateFreeJson({
     systemPrompt,
     userPrompt,
+    images: validImages.length > 0 ? validImages : undefined,
     preferLongContext,
     maxTokens: 4096,
     temperature: 0.25,
@@ -659,6 +679,7 @@ Required JSON schema:
     difficulty,
     sourceFileIds,
     sourceFileNames,
+    sourceImageCount: validImages.length,
     instructions,
     referenceUrl,
     referenceExcerptUsed: Boolean(referenceText),

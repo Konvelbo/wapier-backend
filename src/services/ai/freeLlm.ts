@@ -53,10 +53,17 @@ export function extractJsonFromLlm(raw: string): Record<string, unknown> | null 
   return null;
 }
 
+export interface MultimodalImagePart {
+  mimeType: string;
+  base64Data: string;
+}
+
 export interface FreeJsonOptions {
   systemPrompt: string;
   userPrompt: string;
-  /** Optionnel : si un PDF long (> 25 000 caractères) doit être analysé, Gemini Flash (1M contexte) est privilégié en premier. */
+  /** Images de notes/cours (photos appareil photo ou galerie) à analyser en vision multimodale. */
+  images?: MultimodalImagePart[];
+  /** Si un PDF long (> 25 000 caractères) ou des images sont présents, Gemini Flash est privilégié. */
   preferLongContext?: boolean;
   maxTokens?: number;
   temperature?: number;
@@ -101,11 +108,24 @@ async function callGemini(opts: FreeJsonOptions): Promise<Record<string, unknown
     const key = `gemini:${model}`;
     if (isOnCooldown(key)) continue;
     try {
+      const contents: Array<Record<string, unknown>> = [
+        { text: `${opts.systemPrompt}\n\n${opts.userPrompt.slice(0, 90000)}` },
+      ];
+
+      if (opts.images && opts.images.length > 0) {
+        for (const img of opts.images.slice(0, 6)) {
+          contents.push({
+            inlineData: {
+              mimeType: img.mimeType || 'image/jpeg',
+              data: img.base64Data,
+            },
+          });
+        }
+      }
+
       const response = await ai.models.generateContent({
         model,
-        contents: [
-          { text: `${opts.systemPrompt}\n\n${opts.userPrompt.slice(0, 90000)}` },
-        ],
+        contents,
         config: {
           responseMimeType: 'application/json',
           temperature: opts.temperature ?? 0.25,
@@ -174,23 +194,37 @@ async function callCloudflareWorkersAi(opts: FreeJsonOptions): Promise<Record<st
 async function callOpenRouterFree(opts: FreeJsonOptions): Promise<Record<string, unknown> | null> {
   if (!ENV.OPENROUTER_API_KEY) return null;
 
+  const hasImages = Boolean(opts.images && opts.images.length > 0);
+
   for (const model of OPENROUTER_FREE_MODELS) {
     const key = `or:${model}`;
     if (isOnCooldown(key)) continue;
     try {
+      const userContent: unknown = hasImages
+        ? [
+            { type: 'text', text: opts.userPrompt.slice(0, 22000) },
+            ...(opts.images || []).slice(0, 4).map((img) => ({
+              type: 'image_url',
+              image_url: {
+                url: `data:${img.mimeType || 'image/jpeg'};base64,${img.base64Data}`,
+              },
+            })),
+          ]
+        : opts.userPrompt.slice(0, 24000);
+
       const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${ENV.OPENROUTER_API_KEY}`,
           'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://konvelbo-wapier-backend.hf.space',
+          'HTTP-Referer': 'https://wapier-backend.onrender.com',
           'X-Title': 'Wapier Study AI',
         },
         body: JSON.stringify({
           model,
           messages: [
             { role: 'system', content: opts.systemPrompt },
-            { role: 'user', content: opts.userPrompt.slice(0, 24000) },
+            { role: 'user', content: userContent },
           ],
           temperature: opts.temperature ?? 0.25,
         }),
@@ -210,25 +244,34 @@ async function callOpenRouterFree(opts: FreeJsonOptions): Promise<Record<string,
 }
 
 /**
- * Cascade 100 % gratuite : Groq -> Gemini Flash -> Cloudflare Workers AI -> OpenRouter :free.
- * Retourne un objet JSON validé ou null si aucun fournisseur n'est joignable.
+ * Cascade 100 % gratuite :
+ * - Si des photos de notes/cours sont jointes -> Gemini Flash Vision en priorité, puis OpenRouter :free Vision, puis repli texte.
+ * - Sinon -> Groq -> Gemini Flash -> Cloudflare Workers AI -> OpenRouter :free.
  */
 export async function generateFreeJson(
   opts: FreeJsonOptions,
 ): Promise<{ data: Record<string, unknown>; provider: string } | null> {
-  const order = opts.preferLongContext
+  const hasImages = Boolean(opts.images && opts.images.length > 0);
+  const order = hasImages
     ? [
-        { name: 'gemini', fn: callGemini },
+        { name: 'gemini-vision', fn: callGemini },
+        { name: 'openrouter-free-vision', fn: callOpenRouterFree },
         { name: 'groq', fn: callGroq },
         { name: 'cloudflare-ai', fn: callCloudflareWorkersAi },
-        { name: 'openrouter-free', fn: callOpenRouterFree },
       ]
-    : [
-        { name: 'groq', fn: callGroq },
-        { name: 'gemini', fn: callGemini },
-        { name: 'cloudflare-ai', fn: callCloudflareWorkersAi },
-        { name: 'openrouter-free', fn: callOpenRouterFree },
-      ];
+    : opts.preferLongContext
+      ? [
+          { name: 'gemini', fn: callGemini },
+          { name: 'groq', fn: callGroq },
+          { name: 'cloudflare-ai', fn: callCloudflareWorkersAi },
+          { name: 'openrouter-free', fn: callOpenRouterFree },
+        ]
+      : [
+          { name: 'groq', fn: callGroq },
+          { name: 'gemini', fn: callGemini },
+          { name: 'cloudflare-ai', fn: callCloudflareWorkersAi },
+          { name: 'openrouter-free', fn: callOpenRouterFree },
+        ];
 
   for (const step of order) {
     const data = await step.fn(opts);

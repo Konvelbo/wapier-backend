@@ -39,6 +39,7 @@ studyRouter.post('/generate', async (req: AuthenticatedRequest, res: Response) =
       userId: req.userId!,
       fileIds: Array.isArray(body.fileIds) ? body.fileIds : [],
       uploadedPdfs: Array.isArray(body.uploadedPdfs) ? body.uploadedPdfs : [],
+      noteImages: Array.isArray(body.noteImages) ? body.noteImages : [],
       instructions: typeof body.instructions === 'string' ? body.instructions : '',
       referenceUrl: typeof body.referenceUrl === 'string' ? body.referenceUrl : null,
       language: body.language === 'en' ? 'en' : 'fr',
