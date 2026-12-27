@@ -2,12 +2,15 @@ import { Response, Router } from 'express';
 
 import { AuthenticatedRequest, requireClerkUser } from '../middleware/clerkAuth';
 import {
+  addExercisesBatch,
   buildStudyWorksheetHtml,
   deleteUserStudySession,
+  generateDayExercises,
   generateStudySession,
   getUserStudySession,
   gradeStudyExercise,
   listUserStudySessions,
+  removeExercisesBatch,
 } from '../services/study/studyService';
 
 export const studyRouter = Router();
@@ -29,8 +32,8 @@ studyRouter.get('/sessions', async (req: AuthenticatedRequest, res: Response) =>
 
 /**
  * POST /api/study/generate
- * Analyse un ou plusieurs cours PDF + consignes/chapitres/lien du prof,
- * vérifie la couverture des chapitres et génère un plan de révision + exercices interactifs.
+ * Génère un programme de révision (mode Examen jour par jour ou Express)
+ * avec 15 exercices minimum dès le Jour 1 et détection automatique des matières à calculs.
  */
 studyRouter.post('/generate', async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -41,22 +44,25 @@ studyRouter.post('/generate', async (req: AuthenticatedRequest, res: Response) =
       uploadedPdfs: Array.isArray(body.uploadedPdfs) ? body.uploadedPdfs : [],
       noteImages: Array.isArray(body.noteImages) ? body.noteImages : [],
       instructions: typeof body.instructions === 'string' ? body.instructions : '',
-      referenceUrl: typeof body.referenceUrl === 'string' ? body.referenceUrl : null,
       language: body.language === 'en' ? 'en' : 'fr',
       difficulty: body.difficulty,
-      exerciseCount: body.exerciseCount,
+      studyMode: body.studyMode === 'exam' ? 'exam' : 'express',
+      examDateMs: typeof body.examDateMs === 'number' ? body.examDateMs : null,
+      dailyNotifications: Boolean(body.dailyNotifications),
+      reminderHour: typeof body.reminderHour === 'number' ? body.reminderHour : 18,
     });
     res.status(201).json({ session });
   } catch (err) {
     const msg = (err as Error).message || 'Erreur lors de la génération de la révision.';
-    const status = msg.includes('Sélectionnez') || msg.includes('Select') || msg.includes('valide') ? 400 : 500;
+    const status =
+      msg.includes('Sélectionnez') || msg.includes('Select') || msg.includes('valide') ? 400 : 500;
     res.status(status).json({ error: msg });
   }
 });
 
 /**
  * GET /api/study/sessions/:id
- * Retourne le détail complet d'une session de révision (chapitres, plan, exercices, corrections).
+ * Retourne le détail complet d'une session de révision (programme jour par jour, exercices, corrections).
  */
 studyRouter.get('/sessions/:id', async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -72,12 +78,82 @@ studyRouter.get('/sessions/:id', async (req: AuthenticatedRequest, res: Response
 });
 
 /**
+ * POST /api/study/sessions/:id/days/:dayNumber/generate
+ * Génère le lot complet de 15 exercices pour un jour donné du programme d'examen.
+ */
+studyRouter.post(
+  '/sessions/:id/days/:dayNumber/generate',
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await generateDayExercises({
+        userId: req.userId!,
+        sessionId: String(req.params.id),
+        dayNumber: Number(req.params.dayNumber) || 1,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = (err as Error).message || 'Erreur lors de la génération des exercices du jour.';
+      const status = msg.includes('introuvable') ? 404 : 500;
+      res.status(status).json({ error: msg });
+    }
+  },
+);
+
+/**
+ * POST /api/study/sessions/:id/days/:dayNumber/add-exercises
+ * Ajoute un lot de +5 exercices supplémentaires sur le jour sélectionné.
+ */
+studyRouter.post(
+  '/sessions/:id/days/:dayNumber/add-exercises',
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const count = Number(req.body?.count) || 5;
+      const result = await addExercisesBatch({
+        userId: req.userId!,
+        sessionId: String(req.params.id),
+        dayNumber: Number(req.params.dayNumber) || 1,
+        count,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = (err as Error).message || "Impossible d'ajouter des exercices.";
+      const status = msg.includes('introuvable') ? 404 : msg.includes('Maximum') ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  },
+);
+
+/**
+ * POST /api/study/sessions/:id/days/:dayNumber/remove-exercises
+ * Supprime un lot de -5 exercices (sans jamais descendre sous le minimum strict de 15).
+ */
+studyRouter.post(
+  '/sessions/:id/days/:dayNumber/remove-exercises',
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const count = Number(req.body?.count) || 5;
+      const result = await removeExercisesBatch({
+        userId: req.userId!,
+        sessionId: String(req.params.id),
+        dayNumber: Number(req.params.dayNumber) || 1,
+        count,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = (err as Error).message || 'Impossible de supprimer des exercices.';
+      const status = msg.includes('introuvable') ? 404 : msg.includes('minimum') ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  },
+);
+
+/**
  * POST /api/study/sessions/:id/grade
- * Corrige la réponse d'un étudiant sur un exercice précis via IA et sauvegarde le résultat.
+ * Corrige la réponse texte OU photo manuscrite (maths/calculs) d'un étudiant via IA.
  */
 studyRouter.post('/sessions/:id/grade', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { exerciseId, userAnswer } = req.body || {};
+    const { exerciseId, userAnswer, answerImage } = req.body || {};
     if (!exerciseId || typeof exerciseId !== 'string') {
       res.status(400).json({ error: "Identifiant d'exercice requis." });
       return;
@@ -87,6 +163,7 @@ studyRouter.post('/sessions/:id/grade', async (req: AuthenticatedRequest, res: R
       sessionId: String(req.params.id),
       exerciseId,
       userAnswer: String(userAnswer || ''),
+      answerImage: answerImage && typeof answerImage === 'object' ? answerImage : null,
     });
     res.json(result);
   } catch (err) {
@@ -97,7 +174,7 @@ studyRouter.post('/sessions/:id/grade', async (req: AuthenticatedRequest, res: R
 });
 
 /**
- * GET /api/study/sessions/:id/worksheet-html?includeAnswers=1
+ * GET /api/study/sessions/:id/worksheet-html?includeAnswers=1&day=1
  * Génère le HTML prêt à être converti en PDF téléchargeable (via expo-print / navigateur).
  */
 studyRouter.get('/sessions/:id/worksheet-html', async (req: AuthenticatedRequest, res: Response) => {
@@ -108,7 +185,8 @@ studyRouter.get('/sessions/:id/worksheet-html', async (req: AuthenticatedRequest
       return;
     }
     const includeAnswers = String(req.query.includeAnswers || '0') === '1';
-    const html = buildStudyWorksheetHtml(session, includeAnswers);
+    const dayParam = req.query.day ? Number(req.query.day) : undefined;
+    const html = buildStudyWorksheetHtml(session, includeAnswers, dayParam);
     res.json({
       fileName: `${session.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'exercices'}_wapier.pdf`,
       html,
