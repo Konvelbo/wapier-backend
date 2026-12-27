@@ -116,14 +116,23 @@ whatsappRouter.get('/sync/preview', (req: AuthenticatedRequest, res: Response) =
     return;
   }
 
+  let overrideActiveJids: Set<string> | undefined;
+  if (typeof req.query.jids === 'string') {
+    const list = req.query.jids
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    overrideActiveJids = new Set(list);
+  }
+
   const filter: SyncDateFilter = { startDateMs, endDateMs };
-  const matchedCount = SessionManager.previewSyncCount(userId, filter);
+  const matchedCount = SessionManager.previewSyncCount(userId, filter, overrideActiveJids);
   res.json({ matchedCount });
 });
 
 /**
  * POST /api/whatsapp/sync
- * Lance le tri IA uniquement sur la plage choisie ("Du X au Y" ou "Du X à maintenant").
+ * Lance le tri IA uniquement sur les sources cochées et la plage choisie ("Du X au Y" ou "Du X à maintenant").
  */
 whatsappRouter.post('/sync', async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -140,6 +149,14 @@ whatsappRouter.post('/sync', async (req: AuthenticatedRequest, res: Response) =>
     if (endDateMs !== null && endDateMs < startDateMs) {
       res.status(400).json({ error: 'La date de fin doit être postérieure à la date de début.' });
       return;
+    }
+
+    // Synchroniser explicitement les sources cochées à l'écran avant de lancer le tri
+    if (Array.isArray(req.body?.activeJids)) {
+      const explicitJids = req.body.activeJids
+        .map((j: unknown) => String(j || '').trim())
+        .filter(Boolean);
+      await Store.setBulkSourcesActive(userId, explicitJids);
     }
 
     const result = await SessionManager.startTargetedSync(userId, { startDateMs, endDateMs });

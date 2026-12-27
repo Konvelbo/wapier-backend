@@ -70,6 +70,18 @@ export function unwrapWhatsAppMessage(rawMessage: unknown): Record<string, unkno
     } else if (current?.documentWithCaptionMessage?.message) {
       current = current.documentWithCaptionMessage.message;
       unwrapped = true;
+    } else if (current?.editedMessage?.message) {
+      current = current.editedMessage.message;
+      unwrapped = true;
+    } else if (current?.associatedChildMessage?.message) {
+      current = current.associatedChildMessage.message;
+      unwrapped = true;
+    } else if (current?.groupStatusMessage?.message) {
+      current = current.groupStatusMessage.message;
+      unwrapped = true;
+    } else if (current?.groupStatusMessageV2?.message) {
+      current = current.groupStatusMessageV2.message;
+      unwrapped = true;
     }
   }
 
@@ -100,6 +112,7 @@ export function extractMediaMetadata(msg: WAMessage): ExtractedMediaMeta | null 
   const isPdf =
     rawMime === 'application/pdf' ||
     rawMime === 'application/x-pdf' ||
+    rawMime.includes('pdf') ||
     originalFileName.toLowerCase().endsWith('.pdf');
 
   if (!isPdf) {
@@ -131,20 +144,33 @@ export function extractMessageTimestampMs(msg: WAMessage): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed * 1000 : Date.now();
 }
 
+function extractErrorHttpStatus(err: unknown): number | null {
+  if (!err || typeof err !== 'object') return null;
+  const e = err as { status?: unknown; output?: { statusCode?: unknown } };
+  if (typeof e.output?.statusCode === 'number') return e.output.statusCode;
+  if (typeof e.status === 'number') return e.status;
+  return null;
+}
+
 /**
- * Télécharge le binaire PDF déchiffré d'un message WhatsApp avec tentatives de secours.
+ * Télécharge le binaire PDF déchiffré d'un message WhatsApp avec gestion explicite
+ * du ré-upload média (`sock.updateMediaMessage`) lorsque l'URL CDN WhatsApp a expiré (403/404/410).
+ * Corrige le bug Baileys v7 où `Boom` expose `error.output.statusCode` au lieu de `error.status`.
  */
 export async function downloadMediaBufferSafe(
   msg: WAMessage,
   sock: WASocket,
   maxRetries = 3,
+  onMessageRefreshed?: (refreshedMsg: WAMessage) => void,
 ): Promise<Buffer | null> {
   const silentLogger = pino({ level: 'silent' });
+  let currentMsg = msg;
+  let reuploadAttempted = false;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const buffer = await downloadMediaMessage(
-        msg,
+        currentMsg,
         'buffer',
         {},
         {
@@ -160,10 +186,42 @@ export async function downloadMediaBufferSafe(
         return null;
       }
     } catch (err) {
+      const errMsg = (err as Error)?.message || '';
+      const statusCode = extractErrorHttpStatus(err);
+      const needsReupload =
+        statusCode === 401 ||
+        statusCode === 403 ||
+        statusCode === 404 ||
+        statusCode === 410 ||
+        errMsg.includes('Failed to fetch stream');
+
+      if (needsReupload && !reuploadAttempted && typeof sock.updateMediaMessage === 'function') {
+        reuploadAttempted = true;
+        try {
+          const refreshed = await Promise.race([
+            sock.updateMediaMessage(currentMsg),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('media_reupload_timeout')), 14_000),
+            ),
+          ]);
+          if (refreshed) {
+            currentMsg = refreshed;
+            onMessageRefreshed?.(refreshed);
+            // Retenter immédiatement avec la nouvelle URL CDN fraîchement fournie par le téléphone
+            continue;
+          }
+        } catch (reuploadErr) {
+          console.warn(
+            '[WhatsApp/PDF] Ré-upload média refusé/expiré par le téléphone :',
+            (reuploadErr as Error).message,
+          );
+        }
+      }
+
       if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        await new Promise((r) => setTimeout(r, 1200 * attempt));
       } else {
-        console.warn('[WhatsApp/PDF] Échec téléchargement PDF :', (err as Error).message);
+        console.warn('[WhatsApp/PDF] Échec téléchargement PDF :', errMsg);
       }
     }
   }

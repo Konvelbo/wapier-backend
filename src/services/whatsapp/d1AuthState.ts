@@ -17,6 +17,11 @@ interface D1AuthUserRow {
   user_id: string;
 }
 
+export interface LidPnPair {
+  lid: string;
+  pn: string;
+}
+
 /**
  * AuthState Baileys 100 % persistant sur Cloudflare D1 (`wapier_wa_auth`).
  * Permet au backend de survivre aux redémarrages ou mises en veille d'un disque éphémère
@@ -25,6 +30,7 @@ interface D1AuthUserRow {
 export async function useD1AuthState(userId: string): Promise<{
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
+  initialLidMappings: LidPnPair[];
 }> {
   const cache = new Map<string, string>();
   const dirtyUpserts = new Map<string, string>();
@@ -145,7 +151,29 @@ export async function useD1AuthState(userId: string): Promise<{
 
   const creds: AuthenticationCreds = readRaw<AuthenticationCreds>('creds') || initAuthCreds();
 
+  // Pré-chargement instantané des correspondances LID <-> numéro (Baileys v7) déjà stockées dans D1
+  const initialLidMappings: LidPnPair[] = [];
+  for (const [keyId, valJson] of cache.entries()) {
+    if (!keyId.startsWith('lid-mapping-')) continue;
+    try {
+      const parsed = JSON.parse(valJson);
+      if (typeof parsed !== 'string' || !parsed) continue;
+      const suffix = keyId.slice('lid-mapping-'.length);
+      if (suffix.endsWith('_reverse')) {
+        const lidUser = suffix.slice(0, -'_reverse'.length);
+        if (lidUser) {
+          initialLidMappings.push({ lid: lidUser, pn: parsed });
+        }
+      } else if (suffix) {
+        initialLidMappings.push({ lid: parsed, pn: suffix });
+      }
+    } catch {
+      // ignorer les entrées malformées
+    }
+  }
+
   return {
+    initialLidMappings,
     state: {
       creds,
       keys: {

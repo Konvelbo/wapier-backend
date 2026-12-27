@@ -29,6 +29,7 @@ import { Store } from '../db/store';
 import { cachePdfExtractedText, extractFullPdfTextFromBuffer } from '../study/studyService';
 import {
   hasStoredD1Auth,
+  LidPnPair,
   listUsersWithStoredD1Auth,
   useD1AuthState,
   wipeD1AuthState,
@@ -46,7 +47,11 @@ interface UserRuntimeSession {
   qrUpdatedAtMs: number | null;
   lastError: string | null;
   selfJid: string | null;
+  selfLid: string | null;
   contactNames: Map<string, string>;
+  lidToPn: Map<string, string>;
+  pnToLid: Map<string, string>;
+  historyListeners: Set<() => void>;
   reconnectTimer: NodeJS.Timeout | null;
   progress: SyncProgress;
 }
@@ -110,7 +115,11 @@ class WhatsAppSessionManager {
         qrUpdatedAtMs: null,
         lastError: null,
         selfJid: null,
+        selfLid: null,
         contactNames: new Map(),
+        lidToPn: new Map(),
+        pnToLid: new Map(),
+        historyListeners: new Set(),
         reconnectTimer: null,
         progress: {
           isRunning: false,
@@ -174,6 +183,92 @@ class WhatsAppSessionManager {
     }
   }
 
+  private extractJidUser(jid: string | null | undefined): string {
+    if (!jid || typeof jid !== 'string') return '';
+    return jid.split('@')[0].split(':')[0].trim();
+  }
+
+  private isLidJid(jid: string | null | undefined): boolean {
+    return Boolean(jid && (jid.endsWith('@lid') || jid.endsWith('@hosted.lid')));
+  }
+
+  private isPnJid(jid: string | null | undefined): boolean {
+    return Boolean(jid && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@hosted')));
+  }
+
+  private registerLidPnMapping(
+    runtime: UserRuntimeSession,
+    lid?: string | null,
+    pn?: string | null,
+  ): void {
+    const lidUser = this.extractJidUser(lid);
+    const pnUser = this.extractJidUser(pn);
+    if (!lidUser || !pnUser) return;
+    if (!/^\d{5,25}$/.test(lidUser) || !/^\d{5,20}$/.test(pnUser)) return;
+    runtime.lidToPn.set(lidUser, pnUser);
+    runtime.pnToLid.set(pnUser, lidUser);
+  }
+
+  private resolveCanonicalJidSync(
+    runtime: UserRuntimeSession,
+    rawJid?: string | null,
+    altJid?: string | null,
+  ): string | null {
+    if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@broadcast') || rawJid.endsWith('@newsletter')) {
+      return null;
+    }
+    if (rawJid.endsWith('@g.us')) {
+      return rawJid;
+    }
+    if (this.isPnJid(rawJid)) {
+      const pnUser = this.extractJidUser(rawJid);
+      if (this.isLidJid(altJid)) {
+        this.registerLidPnMapping(runtime, altJid, rawJid);
+      }
+      return pnUser && pnUser !== '0' ? `${pnUser}@s.whatsapp.net` : null;
+    }
+    if (this.isLidJid(rawJid)) {
+      const lidUser = this.extractJidUser(rawJid);
+      if (this.isPnJid(altJid)) {
+        this.registerLidPnMapping(runtime, rawJid, altJid);
+        const altUser = this.extractJidUser(altJid);
+        return altUser && altUser !== '0' ? `${altUser}@s.whatsapp.net` : null;
+      }
+      const mappedPn = runtime.lidToPn.get(lidUser);
+      if (mappedPn) {
+        return `${mappedPn}@s.whatsapp.net`;
+      }
+      if (runtime.selfLid && lidUser === this.extractJidUser(runtime.selfLid) && runtime.selfJid) {
+        return runtime.selfJid;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  private async resolveCanonicalJidAsync(
+    runtime: UserRuntimeSession,
+    rawJid?: string | null,
+    altJid?: string | null,
+  ): Promise<string | null> {
+    const syncResolved = this.resolveCanonicalJidSync(runtime, rawJid, altJid);
+    if (syncResolved) return syncResolved;
+    if (!rawJid || !this.isLidJid(rawJid)) return null;
+
+    try {
+      const lidMapping = runtime.sock?.signalRepository?.lidMapping;
+      if (lidMapping && typeof lidMapping.getPNForLID === 'function') {
+        const pnJid = await lidMapping.getPNForLID(rawJid);
+        if (pnJid && this.isPnJid(pnJid)) {
+          this.registerLidPnMapping(runtime, rawJid, pnJid);
+          const pnUser = this.extractJidUser(pnJid);
+          return pnUser && pnUser !== '0' ? `${pnUser}@s.whatsapp.net` : null;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   public getStatus(userId: string) {
     const runtime = this.getOrCreateRuntime(userId);
     const saved = Store.getUserSettings(userId);
@@ -197,6 +292,13 @@ class WhatsAppSessionManager {
       }
     }
 
+    const indexedStats = MediaIndex.getIndexStats(userId);
+    const hadInitialHistoryDump = Boolean(
+      runtime.sock?.authState?.creds?.processedHistoryMessages?.length,
+    );
+    const contactHistoryNeedsRelink =
+      runtime.status === 'connected' && hadInitialHistoryDump && indexedStats.contacts === 0;
+
     return {
       status: runtime.status,
       phoneNumber: runtime.phoneNumber,
@@ -208,6 +310,8 @@ class WhatsAppSessionManager {
       progress: runtime.progress,
       activeFilter: saved.filter,
       pendingDownloadsCount: Store.listPendingDownloads(userId).length,
+      indexedStats,
+      contactHistoryNeedsRelink,
     };
   }
 
@@ -283,10 +387,26 @@ class WhatsAppSessionManager {
     const authDir = this.getSessionFolder(userId);
     fs.mkdirSync(authDir, { recursive: true });
 
-    const [{ state, saveCreds }, waVersion] = await Promise.all([
-      CloudflareD1.isConfigured() ? useD1AuthState(userId) : useMultiFileAuthState(authDir),
+    const [authBundle, waVersion] = await Promise.all([
+      CloudflareD1.isConfigured()
+        ? useD1AuthState(userId)
+        : useMultiFileAuthState(authDir).then((res) => ({
+            ...res,
+            initialLidMappings: [] as LidPnPair[],
+          })),
       getLatestWaVersion(),
     ]);
+    const { state, saveCreds, initialLidMappings } = authBundle;
+
+    // Charger immédiatement toutes les correspondances LID <-> numéro (contacts privés Baileys v7)
+    for (const pair of initialLidMappings) {
+      this.registerLidPnMapping(runtime, pair.lid, pair.pn);
+    }
+    if (state.creds.me?.lid && state.creds.me?.id) {
+      runtime.selfLid = state.creds.me.lid;
+      runtime.selfJid = jidNormalizedUser(state.creds.me.id);
+      this.registerLidPnMapping(runtime, state.creds.me.lid, state.creds.me.id);
+    }
 
     runtime.status = mode === 'restore' ? 'connecting' : 'pairing';
 
@@ -303,95 +423,131 @@ class WhatsAppSessionManager {
     runtime.sock = sock;
     sock.ev.on('creds.update', saveCreds);
 
-    // Résolution des noms de contacts et conversations
+    sock.ev.on('lid-mapping.update', (mapping) => {
+      this.registerLidPnMapping(runtime, mapping.lid, mapping.pn);
+    });
+
+    const ingestContact = (c: {
+      id?: string;
+      lid?: string;
+      phoneNumber?: string;
+      name?: string;
+      notify?: string;
+      verifiedName?: string;
+    }) => {
+      if (c.lid && c.phoneNumber) {
+        this.registerLidPnMapping(runtime, c.lid, c.phoneNumber);
+      } else if (this.isLidJid(c.id) && c.phoneNumber) {
+        this.registerLidPnMapping(runtime, c.id, c.phoneNumber);
+      } else if (this.isPnJid(c.id) && c.lid) {
+        this.registerLidPnMapping(runtime, c.lid, c.id);
+      }
+      const canonical = this.resolveCanonicalJidSync(runtime, c.id, c.phoneNumber);
+      if (!canonical) return;
+      const label = (c.name || c.notify || c.verifiedName || '').trim();
+      if (label) {
+        runtime.contactNames.set(canonical, label);
+      }
+      if (!canonical.endsWith('@g.us')) {
+        const isSelf = Boolean(runtime.selfJid && canonical === runtime.selfJid);
+        Store.upsertDiscoveredSource(userId, canonical, label, isSelf ? 'self' : 'contact', isSelf);
+      }
+    };
+
+    const ingestChat = (chat: {
+      id?: string | null;
+      lidJid?: string | null;
+      pnJid?: string | null;
+      name?: string | null;
+      messages?: Array<{ message?: WAMessage | null }> | null;
+    }) => {
+      if (chat.lidJid && chat.pnJid) {
+        this.registerLidPnMapping(runtime, chat.lidJid, chat.pnJid);
+      } else if (this.isLidJid(chat.id) && chat.pnJid) {
+        this.registerLidPnMapping(runtime, chat.id, chat.pnJid);
+      } else if (this.isPnJid(chat.id) && chat.lidJid) {
+        this.registerLidPnMapping(runtime, chat.lidJid, chat.id);
+      }
+      const canonical = this.resolveCanonicalJidSync(runtime, chat.id, chat.pnJid);
+      if (!canonical) return;
+      const isGroup = canonical.endsWith('@g.us');
+      const isSelf = Boolean(runtime.selfJid && canonical === runtime.selfJid);
+      const name = (chat.name || runtime.contactNames.get(canonical) || '').trim();
+      if (name) {
+        runtime.contactNames.set(canonical, name);
+      }
+      Store.upsertDiscoveredSource(
+        userId,
+        canonical,
+        isSelf ? 'Mes messages personnels (Moi-même)' : name,
+        isSelf ? 'self' : isGroup ? 'group' : 'contact',
+        isSelf,
+      );
+      for (const wrapped of chat.messages || []) {
+        if (wrapped?.message) {
+          MediaIndex.recordChatAnchor(userId, canonical, wrapped.message);
+        }
+      }
+    };
+
+    // Résolution des noms de contacts et conversations (PN + LID Baileys v7)
     sock.ev.on('contacts.upsert', (contacts) => {
       for (const c of contacts) {
-        if (!c.id || c.id.endsWith('@lid') || c.id === 'status@broadcast') continue;
-        const normJid = jidNormalizedUser(c.id);
-        const label = (c.name || c.notify || c.verifiedName || '').trim();
-        if (label) {
-          runtime.contactNames.set(normJid, label);
-        }
-        if (!normJid.endsWith('@g.us')) {
-          Store.upsertDiscoveredSource(userId, normJid, label, 'contact', false);
-        }
+        ingestContact(c as Parameters<typeof ingestContact>[0]);
       }
     });
 
     sock.ev.on('contacts.update', (updates) => {
       for (const c of updates) {
-        if (!c.id || c.id.endsWith('@lid') || c.id === 'status@broadcast') continue;
-        const normJid = jidNormalizedUser(c.id);
-        const label = (c.name || c.notify || c.verifiedName || '').trim();
-        if (label) {
-          runtime.contactNames.set(normJid, label);
-          if (!normJid.endsWith('@g.us')) {
-            Store.upsertDiscoveredSource(userId, normJid, label, 'contact', false);
-          }
-        }
+        ingestContact(c as Parameters<typeof ingestContact>[0]);
       }
     });
 
     sock.ev.on('chats.upsert', (chats) => {
       for (const chat of chats || []) {
-        if (!chat.id || chat.id.endsWith('@lid') || chat.id === 'status@broadcast') continue;
-        const normJid = jidNormalizedUser(chat.id);
-        const isGroup = normJid.endsWith('@g.us');
-        const name = (chat.name || runtime.contactNames.get(normJid) || '').trim();
-        if (name) {
-          runtime.contactNames.set(normJid, name);
-        }
-        Store.upsertDiscoveredSource(userId, normJid, name, isGroup ? 'group' : 'contact', false);
+        ingestChat(chat as Parameters<typeof ingestChat>[0]);
       }
+      MediaIndex.saveToDisk(userId);
     });
 
     sock.ev.on('chats.update', (updates) => {
       for (const chat of updates || []) {
-        if (!chat.id || chat.id.endsWith('@lid') || chat.id === 'status@broadcast') continue;
-        const normJid = jidNormalizedUser(chat.id);
-        if (chat.name) {
-          const isGroup = normJid.endsWith('@g.us');
-          runtime.contactNames.set(normJid, chat.name.trim());
-          Store.upsertDiscoveredSource(
-            userId,
-            normJid,
-            chat.name.trim(),
-            isGroup ? 'group' : 'contact',
-            false,
-          );
-        }
+        ingestChat(chat as Parameters<typeof ingestChat>[0]);
       }
     });
 
-    // Indexation légère de l'historique (0 Mo téléchargé ici)
-    sock.ev.on('messaging-history.set', ({ messages, chats, contacts }) => {
-      for (const c of contacts || []) {
-        if (!c.id || c.id.endsWith('@lid') || c.id === 'status@broadcast') continue;
-        const normJid = jidNormalizedUser(c.id);
-        const label = (c.name || c.notify || '').trim();
-        if (label) {
-          runtime.contactNames.set(normJid, label);
+    // Indexation légère de l'historique (0 Mo téléchargé ici) — inclut les conversations privées @lid
+    sock.ev.on('messaging-history.set', ({ messages, chats, contacts, lidPnMappings }) => {
+      void (async () => {
+        for (const m of lidPnMappings || []) {
+          this.registerLidPnMapping(runtime, m.lid, m.pn);
         }
-      }
-      for (const chat of chats || []) {
-        if (!chat.id || chat.id.endsWith('@lid') || chat.id === 'status@broadcast') continue;
-        const normJid = jidNormalizedUser(chat.id);
-        const name = (chat.name || runtime.contactNames.get(normJid) || '').trim();
-        const type: SourceType = normJid.endsWith('@g.us') ? 'group' : 'contact';
-        Store.upsertDiscoveredSource(userId, normJid, name, type, false);
-      }
-      for (const msg of messages || []) {
-        this.indexIncomingMessage(userId, runtime, msg, false);
-      }
-      MediaIndex.saveToDisk(userId);
+        for (const c of contacts || []) {
+          ingestContact(c as Parameters<typeof ingestContact>[0]);
+        }
+        for (const chat of chats || []) {
+          ingestChat(chat as Parameters<typeof ingestChat>[0]);
+        }
+        for (const msg of messages || []) {
+          await this.indexIncomingMessage(userId, runtime, msg, false);
+        }
+        MediaIndex.saveToDisk(userId);
+        for (const listener of runtime.historyListeners) {
+          try {
+            listener();
+          } catch (_) {}
+        }
+      })();
     });
 
-    // Messages reçus en direct
+    // Messages reçus en direct (groupes + contacts privés @lid)
     sock.ev.on('messages.upsert', ({ messages }) => {
-      for (const msg of messages || []) {
-        this.indexIncomingMessage(userId, runtime, msg, true);
-      }
-      MediaIndex.saveToDisk(userId);
+      void (async () => {
+        for (const msg of messages || []) {
+          await this.indexIncomingMessage(userId, runtime, msg, true);
+        }
+        MediaIndex.saveToDisk(userId);
+      })();
     });
 
     return await new Promise<string>((resolve, reject) => {
@@ -488,6 +644,10 @@ class WhatsAppSessionManager {
 
           if (sock.user?.id) {
             runtime.selfJid = jidNormalizedUser(sock.user.id);
+            if (sock.user.lid) {
+              runtime.selfLid = sock.user.lid;
+              this.registerLidPnMapping(runtime, sock.user.lid, sock.user.id);
+            }
             const detectedDigits = runtime.selfJid.split('@')[0].replace(/\D/g, '');
             if (detectedDigits.length >= 8) {
               runtime.phoneNumber = detectedDigits;
@@ -573,34 +733,34 @@ class WhatsAppSessionManager {
     }
   }
 
-  private indexIncomingMessage(
+  private async indexIncomingMessage(
     userId: string,
     runtime: UserRuntimeSession,
     msg: WAMessage,
     isLiveEvent: boolean,
-  ): void {
+  ): Promise<void> {
     const rawJid = msg.key?.remoteJid;
-    if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@lid')) return;
+    const altJid = (msg.key as { remoteJidAlt?: string } | undefined)?.remoteJidAlt;
+    const jid = await this.resolveCanonicalJidAsync(runtime, rawJid, altJid);
+    if (!jid) return;
 
-    const jid = rawJid.endsWith('@g.us') ? rawJid : jidNormalizedUser(rawJid);
+    // Toujours enregistrer l'ancre du message le plus ancien pour permettre `fetchMessageHistory`
+    MediaIndex.recordChatAnchor(userId, jid, msg);
+
     const isSelf = Boolean(runtime.selfJid && jid === runtime.selfJid);
     const type: SourceType = isSelf ? 'self' : jid.endsWith('@g.us') ? 'group' : 'contact';
 
+    const existingSource = Store.listSources(userId).find((s) => s.jid === jid);
     const fallbackName = isSelf
       ? 'Mes messages personnels (Moi-même)'
-      : msg.pushName || jid.split('@')[0];
-    const resolvedName = runtime.contactNames.get(jid) || fallbackName;
+      : (!msg.key?.fromMe && msg.pushName) || existingSource?.name || jid.split('@')[0];
+    const resolvedName = runtime.contactNames.get(jid) || existingSource?.name || fallbackName;
 
     if (type !== 'group') {
       Store.upsertDiscoveredSource(userId, jid, resolvedName, type, isSelf);
     }
 
-    const normalizedMsg: WAMessage = {
-      ...msg,
-      key: { ...msg.key, remoteJid: jid },
-    };
-
-    const indexed = MediaIndex.indexMessageIfMedia(userId, normalizedMsg, resolvedName, type);
+    const indexed = MediaIndex.indexMessageIfMedia(userId, msg, jid, resolvedName, type);
     if (!indexed || !isLiveEvent) return;
 
     const settings = Store.getUserSettings(userId);
@@ -615,9 +775,80 @@ class WhatsAppSessionManager {
     }
   }
 
-  public previewSyncCount(userId: string, filter: SyncDateFilter): number {
-    const activeJids = Store.getActiveJids(userId);
+  public previewSyncCount(
+    userId: string,
+    filter: SyncDateFilter,
+    overrideActiveJids?: Set<string>,
+  ): number {
+    const activeJids =
+      overrideActiveJids && overrideActiveJids.size > 0
+        ? overrideActiveJids
+        : overrideActiveJids && overrideActiveJids.size === 0
+          ? overrideActiveJids
+          : Store.getActiveJids(userId);
     return MediaIndex.filterBySourcesAndDates(userId, activeJids, filter).length;
+  }
+
+  /**
+   * Tente de récupérer à la demande les messages plus anciens d'une conversation (contact ou groupe)
+   * depuis le téléphone WhatsApp via `sock.fetchMessageHistory` lorsque l'ancre connue est plus récente
+   * que la date de début choisie par l'utilisateur.
+   */
+  private async pullMissingHistoryForSources(
+    userId: string,
+    runtime: UserRuntimeSession,
+    activeJids: Set<string>,
+    startDateMs: number,
+  ): Promise<void> {
+    const sock = runtime.sock;
+    if (!sock || typeof sock.fetchMessageHistory !== 'function') return;
+
+    for (const jid of activeJids) {
+      const anchor = MediaIndex.getChatAnchor(userId, jid);
+      if (!anchor) continue;
+      if (anchor.oldestTimestampMs <= startDateMs) continue;
+
+      // Jusqu'à 2 lots de 50 messages pour remonter jusqu'à `startDateMs` sans bloquer l'UX
+      for (let round = 0; round < 2; round++) {
+        const currentAnchor = MediaIndex.getChatAnchor(userId, jid);
+        if (!currentAnchor || currentAnchor.oldestTimestampMs <= startDateMs) break;
+
+        const prevOldest = currentAnchor.oldestTimestampMs;
+        let receivedChunk = false;
+
+        await new Promise<void>((resolve) => {
+          const timeout = setTimeout(() => {
+            runtime.historyListeners.delete(onHistory);
+            resolve();
+          }, 3500);
+
+          const onHistory = () => {
+            receivedChunk = true;
+            clearTimeout(timeout);
+            runtime.historyListeners.delete(onHistory);
+            resolve();
+          };
+
+          runtime.historyListeners.add(onHistory);
+          void sock
+            .fetchMessageHistory(
+              50,
+              currentAnchor.oldestMsgKey,
+              Math.floor(currentAnchor.oldestTimestampMs),
+            )
+            .catch(() => {
+              clearTimeout(timeout);
+              runtime.historyListeners.delete(onHistory);
+              resolve();
+            });
+        });
+
+        const updatedAnchor = MediaIndex.getChatAnchor(userId, jid);
+        if (!receivedChunk || !updatedAnchor || updatedAnchor.oldestTimestampMs >= prevOldest) {
+          break;
+        }
+      }
+    }
   }
 
   public async startTargetedSync(userId: string, filter: SyncDateFilter): Promise<{ queued: number }> {
@@ -637,8 +868,11 @@ class WhatsAppSessionManager {
       .filter((s) => s.isActive)
       .map((s) => s.name);
 
+    // Récupération à la demande d'historique plus ancien si une conversation dispose d'une ancre
+    await this.pullMissingHistoryForSources(userId, runtime, activeJids, filter.startDateMs);
+
     const envelopes = MediaIndex.filterBySourcesAndDates(userId, activeJids, filter);
-    const initialItems: SortingFeedItem[] = envelopes.slice(0, 80).map((env) => ({
+    const initialItems: SortingFeedItem[] = envelopes.slice(0, 250).map((env) => ({
       id: env.messageId,
       fileName: env.originalFileName,
       cleanTitle: env.originalFileName.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' '),
@@ -847,7 +1081,10 @@ class WhatsAppSessionManager {
         feedItem.folderName = existing?.folderName || null;
         feedItem.docType = existing?.docType || null;
         if (existing?.cleanTitle) feedItem.cleanTitle = existing.cleanTitle;
-        feedItem.reason = 'Déjà trié précédemment';
+        feedItem.reason =
+          existing && existing.sourceName && existing.sourceName !== env.sourceName
+            ? `Déjà classé (aussi présent dans ${existing.sourceName})`
+            : 'Déjà trié précédemment';
         feedItem.sortedAtMs = existing?.createdAtMs || Date.now();
       }
       runtime.progress.skipped = (runtime.progress.skipped || 0) + 1;
@@ -865,7 +1102,9 @@ class WhatsAppSessionManager {
       runtime.progress.stage = 'downloading';
 
       const rawMsg = MediaIndex.deserializeRawMessage(env);
-      const buffer = await downloadMediaBufferSafe(rawMsg, runtime.sock);
+      const buffer = await downloadMediaBufferSafe(rawMsg, runtime.sock, 3, (refreshedMsg) => {
+        MediaIndex.updateRawMessage(userId, env.messageId, refreshedMsg);
+      });
       if (!buffer || buffer.length === 0) {
         if (feedItem) {
           feedItem.status = 'error';
