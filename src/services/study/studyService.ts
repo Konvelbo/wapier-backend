@@ -17,7 +17,26 @@ export type ExerciseType = 'mcq' | 'open';
 export type GradeStatus = 'correct' | 'partial' | 'incorrect';
 
 export const MIN_DAILY_EXERCISES = 15;
-export const MAX_DAILY_EXERCISES = 40;
+export const MAX_DAILY_EXERCISES = 30;
+export const EXERCISE_BATCH_STEP = 5;
+
+export interface StudyFormulaItem {
+  label: string;
+  expression: string;
+  whenToUse: string;
+}
+
+export interface StudyTipItem {
+  title: string;
+  detail: string;
+  category: 'method' | 'exam' | 'memory';
+}
+
+export interface StudyTipsPack {
+  formulas: StudyFormulaItem[];
+  tips: StudyTipItem[];
+  commonMistakes: string[];
+}
 
 export interface ChapterCheckItem {
   chapter: string;
@@ -88,6 +107,7 @@ export interface StudySession {
   examDateMs?: number | null;
   dailyNotifications?: boolean;
   reminderHour?: number;
+  dailyExerciseCount?: number;
   isMathOrCalcSubject?: boolean;
   sourceFileIds: string[];
   sourceFileNames: string[];
@@ -96,6 +116,7 @@ export interface StudySession {
   referenceUrl: string | null;
   referenceExcerptUsed: boolean;
   summary: string;
+  studyTips?: StudyTipsPack;
   chapterCheck: ChapterCheckItem[];
   revisionPlan: RevisionPlanStep[];
   days?: StudyDayPlan[];
@@ -204,6 +225,117 @@ export async function extractFullPdfTextFromBuffer(buffer: Buffer): Promise<stri
   } catch {
     return '';
   }
+}
+
+function normalizeDailyExerciseCount(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return MIN_DAILY_EXERCISES;
+  const clamped = Math.min(MAX_DAILY_EXERCISES, Math.max(MIN_DAILY_EXERCISES, Math.round(n)));
+  const snapped = Math.round((clamped - MIN_DAILY_EXERCISES) / EXERCISE_BATCH_STEP) * EXERCISE_BATCH_STEP + MIN_DAILY_EXERCISES;
+  return Math.min(MAX_DAILY_EXERCISES, Math.max(MIN_DAILY_EXERCISES, snapped));
+}
+
+function cleanLatexToReadableMath(input: string): string {
+  let out = String(input || '').trim();
+  if (!out) return '';
+  // Convertir les fractions LaTeX simples ou imbriquées : \frac{a}{b} -> (a) / (b)
+  for (let i = 0; i < 3; i++) {
+    out = out.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1) / ($2)');
+  }
+  out = out
+    .replace(/\\text\{([^{}]*)\}/g, ' $1 ')
+    .replace(/\\mathrm\{([^{}]*)\}/g, '$1')
+    .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
+    .replace(/\\times/g, ' × ')
+    .replace(/\\cdot/g, ' · ')
+    .replace(/\\div/g, ' ÷ ')
+    .replace(/\\pm/g, ' ± ')
+    .replace(/\\leq|\\le/g, ' ≤ ')
+    .replace(/\\geq|\\ge/g, ' ≥ ')
+    .replace(/\\neq|\\ne/g, ' ≠ ')
+    .replace(/\\approx/g, ' ≈ ')
+    .replace(/\\to|\\rightarrow/g, ' → ')
+    .replace(/\\Omega/g, 'Ω')
+    .replace(/\\omega/g, 'ω')
+    .replace(/\\pi/g, 'π')
+    .replace(/\\alpha/g, 'α')
+    .replace(/\\beta/g, 'β')
+    .replace(/\\Delta/g, 'Δ')
+    .replace(/\\theta/g, 'θ')
+    .replace(/\\mu/g, 'μ')
+    .replace(/\\infty/g, '∞')
+    .replace(/\\,|\\;|\\:|\\!/g, ' ')
+    .replace(/_\{([^{}]+)\}/g, '_$1')
+    .replace(/\^\{2\}/g, '²')
+    .replace(/\^\{3\}/g, '³')
+    .replace(/\^\{([^{}]+)\}/g, '^$1')
+    .replace(/\$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return out;
+}
+
+function normalizeStudyTips(raw: unknown): StudyTipsPack {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const formulas: StudyFormulaItem[] = Array.isArray(obj.formulas)
+    ? (obj.formulas as Array<Record<string, unknown>>)
+        .map((f) => ({
+          label: cleanLatexToReadableMath(String(f?.label || '')),
+          expression: cleanLatexToReadableMath(String(f?.expression || '')),
+          whenToUse: cleanLatexToReadableMath(String(f?.whenToUse || '')),
+        }))
+        .filter((f) => Boolean(f.label && f.expression))
+        .slice(0, 10)
+    : [];
+
+  const tips: StudyTipItem[] = Array.isArray(obj.tips)
+    ? (obj.tips as Array<Record<string, unknown>>)
+        .map((tp): StudyTipItem => {
+          const catRaw = String(tp?.category || 'method');
+          const category: StudyTipItem['category'] =
+            catRaw === 'exam' || catRaw === 'memory' ? catRaw : 'method';
+          return {
+            title: cleanLatexToReadableMath(String(tp?.title || '')),
+            detail: cleanLatexToReadableMath(String(tp?.detail || '')),
+            category,
+          };
+        })
+        .filter((tp) => Boolean(tp.title && tp.detail))
+        .slice(0, 10)
+    : [];
+
+  const commonMistakes: string[] = Array.isArray(obj.commonMistakes)
+    ? obj.commonMistakes
+        .map((m) => cleanLatexToReadableMath(String(m || '')))
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
+
+  return { formulas, tips, commonMistakes };
+}
+
+function deduplicateAndNumberExercises(
+  existing: StudyExercise[],
+  incoming: StudyExercise[],
+  dayNumber: number,
+  maxTotalForDay: number,
+): StudyExercise[] {
+  const seen = new Set(
+    existing.map((e) => e.question.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 80)),
+  );
+  const combined = [...existing];
+  for (const ex of incoming) {
+    if (combined.length >= maxTotalForDay) break;
+    const key = ex.question.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    combined.push({
+      ...ex,
+      dayNumber,
+      number: combined.length + 1,
+    });
+  }
+  return combined.map((ex, idx) => ({ ...ex, dayNumber, number: idx + 1 }));
 }
 
 function escapeHtml(input: string): string {
@@ -596,6 +728,7 @@ export interface GenerateStudyInput {
   examDateMs?: number | null;
   dailyNotifications?: boolean;
   reminderHour?: number;
+  dailyExerciseCount?: number;
 }
 
 export async function generateStudySession(input: GenerateStudyInput): Promise<StudySession> {
@@ -612,6 +745,7 @@ export async function generateStudySession(input: GenerateStudyInput): Promise<S
     typeof input.reminderHour === 'number' && input.reminderHour >= 0 && input.reminderHour <= 23
       ? Math.floor(input.reminderHour)
       : 18;
+  const dailyExerciseCount = normalizeDailyExerciseCount(input.dailyExerciseCount);
   const instructions = String(input.instructions || '').trim();
 
   const sourceFileIds: string[] = [];
@@ -716,7 +850,7 @@ export async function generateStudySession(input: GenerateStudyInput): Promise<S
             ? 'Exam morning express memo sheet'
             : d.kind === 'mock_exam'
               ? 'Mock exam & targeted weakness review'
-              : 'Progressive chapter study + 15 daily exercises'
+              : `Progressive chapter study + ${dailyExerciseCount} daily exercises`
         })`,
     )
     .join('\n');
@@ -726,9 +860,13 @@ Respond strictly in ${langLabel} with valid JSON matching the exact schema below
 Your job:
 1. Detect the academic subject from the PDFs/images and set "isMathOrCalcSubject": true ONLY if the course involves Mathematics, Physics, Electronics/Circuits, Accounting calculations, or formal numerical problem-solving; otherwise false.
 2. Verify each chapter covered in the course (or requested by the teacher) with status: "covered", "partial", or "missing".
-3. Build a clear ${totalDays}-day study roadmap matching the EXACT day numbers and kinds provided below.
+3. Produce a high-value "studyTips" cheat-sheet tailored to this exact course:
+   - "formulas": 4-7 essential formulas (for math/science/electronics) OR golden rules/definitions/syntax structures (for humanities/law/languages/CS), each with a crisp "label", clean "expression" in plain readable Unicode math (e.g., "U_AB = I_N × (R_N × R_C) / (R_N + R_C)", "Δ = b² - 4ac", using ×, ÷, √, Ω, ², ³ — NEVER raw LaTeX backslashes like \\frac or \\text), and concise "whenToUse".
+   - "tips": 4-6 practical exam & study methods with "title", "detail", and "category" ("method" | "exam" | "memory").
+   - "commonMistakes": 3-5 classic student traps to avoid on this course.
+4. Build a clear ${totalDays}-day study roadmap matching the EXACT day numbers and kinds provided below.
    - For any day with kind="memo", include 5-7 crisp "memoPoints" (key formulas, rules, or definitions to reread on exam morning).
-4. Generate the first 8 practice exercises for Day 1 (mix of 5 "mcq" with 4 distinct choices + 3 "open" exercises) at difficulty: ${diffLabel}.
+5. Generate the first 8 practice exercises for Day 1 (mix of 5 "mcq" with 4 distinct choices + 3 "open" exercises) at difficulty: ${diffLabel}.
    - Set "requiresCalculation": true ONLY on "open" exercises that require writing math/equations/calculations/circuits on paper. Set false for MCQ or pure theory/language/law questions.
    - For "mcq", "modelAnswer" MUST match the EXACT text of the right choice.
 
@@ -738,6 +876,15 @@ Required JSON schema:
   "subject": "Detected subject name",
   "isMathOrCalcSubject": true | false,
   "summary": "2-3 sentence overview of the course and study strategy",
+  "studyTips": {
+    "formulas": [
+      { "label": "Formula or rule name", "expression": "Exact formula or concise rule", "whenToUse": "When and how to apply it" }
+    ],
+    "tips": [
+      { "title": "Short actionable tip", "detail": "Concrete advice the student can apply immediately", "category": "method" | "exam" | "memory" }
+    ],
+    "commonMistakes": ["Classic error 1 to avoid", "Classic error 2 to avoid"]
+  },
   "chapterCheck": [
     {
       "chapter": "Chapter name",
@@ -790,7 +937,7 @@ Required JSON schema:
     userPrompt,
     images: validImages.length > 0 ? validImages : undefined,
     preferLongContext,
-    maxTokens: 5600,
+    maxTokens: 6400,
     temperature: 0.25,
   });
 
@@ -809,6 +956,7 @@ Required JSON schema:
     typeof raw.isMathOrCalcSubject === 'boolean'
       ? raw.isMathOrCalcSubject
       : detectMathOrCalcFromText(subject, combinedCourseText);
+  const studyTips = normalizeStudyTips(raw.studyTips);
 
   const chapterCheck: ChapterCheckItem[] = Array.isArray(raw.chapterCheck)
     ? (raw.chapterCheck as Array<Record<string, unknown>>)
@@ -865,7 +1013,7 @@ Required JSON schema:
       focus: String(match.focus || '').trim(),
       kind: slot.kind,
       chapters,
-      targetExerciseCount: slot.kind === 'memo' ? 0 : MIN_DAILY_EXERCISES,
+      targetExerciseCount: slot.kind === 'memo' ? 0 : dailyExerciseCount,
       exercisesGenerated: slot.dayNumber === 1,
       ...(memoPoints && memoPoints.length > 0 ? { memoPoints } : {}),
     };
@@ -882,31 +1030,84 @@ Required JSON schema:
 
   const courseContextExcerpt = combinedCourseText.slice(0, 16000);
 
-  // Compléter automatiquement le Jour 1 jusqu'au minimum garanti de 15 exercices
-  if (day1Exercises.length < MIN_DAILY_EXERCISES) {
-    const missing = MIN_DAILY_EXERCISES - day1Exercises.length;
-    const extra = await generateSupplementalExercises({
-      language,
-      subject,
-      difficulty,
-      dayTitle: days[0]?.title || subject,
-      dayFocus: days[0]?.focus || '',
-      dayChapters: days[0]?.chapters || [],
-      dayNumber: 1,
-      count: missing,
-      startNumber: day1Exercises.length + 1,
-      courseContext: courseContextExcerpt,
-      instructions,
-      existingQuestions: day1Exercises.map((e) => e.question),
-      weakTopics: [],
-      subjectIsMathOrCalc: isMathOrCalcSubject,
-    });
-    if (extra.length > 0) {
-      day1Exercises = [...day1Exercises, ...extra];
+  // Compléter en parallèle le Jour 1 jusqu'au volume demandé (15, 20, 25 ou 30)
+  if (day1Exercises.length < dailyExerciseCount) {
+    const missing = dailyExerciseCount - day1Exercises.length;
+    const angles = [
+      'Compréhension des notions clés et QCM rapides',
+      'Application directe, méthodes et calculs intermédiaires',
+      'Problèmes avancés, cas limites et pièges d’examen',
+    ];
+    const chunks: number[] = [];
+    let rem = missing;
+    while (rem > 0) {
+      const size = Math.min(8, rem);
+      chunks.push(size);
+      rem -= size;
+    }
+
+    const existingQuestions = day1Exercises.map((e) => e.question);
+    const parallelBatches = await Promise.all(
+      chunks.map((chunkSize, idx) =>
+        generateSupplementalExercises({
+          language,
+          subject,
+          difficulty,
+          dayTitle: `${days[0]?.title || subject} — Axe ${idx + 1}`,
+          dayFocus: `${days[0]?.focus || ''} · Priorité de ce lot : ${angles[idx % angles.length]}`.trim(),
+          dayChapters: days[0]?.chapters || [],
+          dayNumber: 1,
+          count: chunkSize,
+          startNumber: day1Exercises.length + idx * 8 + 1,
+          courseContext: courseContextExcerpt,
+          instructions,
+          existingQuestions,
+          weakTopics: [],
+          subjectIsMathOrCalc: isMathOrCalcSubject,
+        }).catch(() => [] as StudyExercise[]),
+      ),
+    );
+
+    const flatExtra = parallelBatches.flat();
+    if (flatExtra.length > 0) {
+      day1Exercises = deduplicateAndNumberExercises(
+        day1Exercises,
+        flatExtra,
+        1,
+        dailyExerciseCount,
+      );
+    }
+
+    // Passe de rattrapage rapide si la déduplication laisse un léger manque
+    if (day1Exercises.length < dailyExerciseCount) {
+      const topUp = await generateSupplementalExercises({
+        language,
+        subject,
+        difficulty,
+        dayTitle: days[0]?.title || subject,
+        dayFocus: days[0]?.focus || '',
+        dayChapters: days[0]?.chapters || [],
+        dayNumber: 1,
+        count: Math.min(8, dailyExerciseCount - day1Exercises.length),
+        startNumber: day1Exercises.length + 1,
+        courseContext: courseContextExcerpt,
+        instructions,
+        existingQuestions: day1Exercises.map((e) => e.question),
+        weakTopics: [],
+        subjectIsMathOrCalc: isMathOrCalcSubject,
+      }).catch(() => [] as StudyExercise[]);
+      if (topUp.length > 0) {
+        day1Exercises = deduplicateAndNumberExercises(
+          day1Exercises,
+          topUp,
+          1,
+          dailyExerciseCount,
+        );
+      }
     }
   }
 
-  // Mettre à jour `targetExerciseCount` du Jour 1 pour refléter exactement le lot généré (>= 15 idéalement)
+  // Mettre à jour `targetExerciseCount` du Jour 1
   if (days[0]) {
     days[0].targetExerciseCount = Math.max(MIN_DAILY_EXERCISES, day1Exercises.length);
     days[0].exercisesGenerated = true;
@@ -945,6 +1146,7 @@ Required JSON schema:
     examDateMs,
     dailyNotifications,
     reminderHour,
+    dailyExerciseCount,
     isMathOrCalcSubject,
     sourceFileIds,
     sourceFileNames,
@@ -953,6 +1155,7 @@ Required JSON schema:
     referenceUrl: null,
     referenceExcerptUsed: false,
     summary: String(raw.summary || '').trim(),
+    studyTips,
     chapterCheck,
     revisionPlan,
     days,
@@ -986,8 +1189,11 @@ export async function generateDayExercises(params: {
     throw new Error(`Jour ${params.dayNumber} introuvable dans ce programme.`);
   }
 
+  const targetCount = normalizeDailyExerciseCount(
+    day.targetExerciseCount || session.dailyExerciseCount || MIN_DAILY_EXERCISES,
+  );
   const existingForDay = session.exercises.filter((e) => (e.dayNumber || 1) === params.dayNumber);
-  if (existingForDay.length >= MIN_DAILY_EXERCISES) {
+  if (existingForDay.length >= targetCount) {
     day.exercisesGenerated = true;
     await persistSession(session);
     return { added: [], session: sanitizeSessionForClient(session) };
@@ -997,63 +1203,122 @@ export async function generateDayExercises(params: {
     .filter((e) => e.feedback && e.feedback.score < 70)
     .map((e) => `${e.chapter}: ${e.question.slice(0, 90)}`);
 
-  const targetCount = Math.max(MIN_DAILY_EXERCISES, day.targetExerciseCount || MIN_DAILY_EXERCISES);
   const needed = targetCount - existingForDay.length;
-  const firstBatchCount = Math.min(8, needed);
-  const secondBatchCount = Math.max(0, needed - firstBatchCount);
-
-  const batch1 = await generateSupplementalExercises({
-    language: session.language,
-    subject: session.subject,
-    difficulty: day.kind === 'mock_exam' ? 'avance' : session.difficulty,
-    dayTitle: day.title,
-    dayFocus: day.focus,
-    dayChapters: day.chapters,
-    dayNumber: params.dayNumber,
-    count: firstBatchCount,
-    startNumber: existingForDay.length + 1,
-    courseContext: session.courseContextExcerpt || session.summary,
-    instructions: session.instructions,
-    existingQuestions: session.exercises.map((e) => e.question),
-    weakTopics,
-    subjectIsMathOrCalc: Boolean(session.isMathOrCalcSubject),
-  });
-
-  let batch2: StudyExercise[] = [];
-  if (secondBatchCount > 0) {
-    batch2 = await generateSupplementalExercises({
-      language: session.language,
-      subject: session.subject,
-      difficulty: day.kind === 'mock_exam' ? 'avance' : session.difficulty,
-      dayTitle: day.title,
-      dayFocus: day.focus,
-      dayChapters: day.chapters,
-      dayNumber: params.dayNumber,
-      count: secondBatchCount,
-      startNumber: existingForDay.length + batch1.length + 1,
-      courseContext: session.courseContextExcerpt || session.summary,
-      instructions: session.instructions,
-      existingQuestions: [...session.exercises.map((e) => e.question), ...batch1.map((e) => e.question)],
-      weakTopics,
-      subjectIsMathOrCalc: Boolean(session.isMathOrCalcSubject),
-    });
+  const angles = [
+    'Notions fondamentales et QCM ciblés',
+    'Application directe et exercices de méthode',
+    'Problèmes complets et pièges d’examen',
+    'Renforcement des points faibles et synthèse',
+  ];
+  const chunks: number[] = [];
+  let rem = needed;
+  while (rem > 0) {
+    const size = Math.min(8, rem);
+    chunks.push(size);
+    rem -= size;
   }
 
-  const added = [...batch1, ...batch2];
+  const baseQuestions = session.exercises.map((e) => e.question);
+  const batches = await Promise.all(
+    chunks.map((chunkSize, idx) =>
+      generateSupplementalExercises({
+        language: session.language,
+        subject: session.subject,
+        difficulty: day.kind === 'mock_exam' ? 'avance' : session.difficulty,
+        dayTitle: `${day.title} — Lot ${idx + 1}`,
+        dayFocus: `${day.focus} · ${angles[idx % angles.length]}`.trim(),
+        dayChapters: day.chapters,
+        dayNumber: params.dayNumber,
+        count: chunkSize,
+        startNumber: existingForDay.length + idx * 8 + 1,
+        courseContext: session.courseContextExcerpt || session.summary,
+        instructions: session.instructions,
+        existingQuestions: baseQuestions,
+        weakTopics,
+        subjectIsMathOrCalc: Boolean(session.isMathOrCalcSubject),
+      }).catch(() => [] as StudyExercise[]),
+    ),
+  );
+
+  const mergedDay = deduplicateAndNumberExercises(
+    existingForDay,
+    batches.flat(),
+    params.dayNumber,
+    targetCount,
+  );
+  const added = mergedDay.slice(existingForDay.length);
   if (added.length === 0) {
     throw new Error('Les services IA sont temporairement occupés. Réessayez dans un instant.');
   }
 
-  session.exercises.push(...added);
+  session.exercises = [
+    ...session.exercises.filter((e) => (e.dayNumber || 1) !== params.dayNumber),
+    ...mergedDay,
+  ];
   day.exercisesGenerated = true;
-  day.targetExerciseCount = Math.max(
-    MIN_DAILY_EXERCISES,
-    existingForDay.length + added.length,
-  );
+  day.targetExerciseCount = Math.max(MIN_DAILY_EXERCISES, mergedDay.length);
   session.updatedAtMs = Date.now();
   await persistSession(session);
 
   return { added, session: sanitizeSessionForClient(session) };
+}
+
+/**
+ * Génère (ou régénère) la fiche Tips & Formules pour une session existante.
+ */
+export async function generateSessionStudyTips(params: {
+  userId: string;
+  sessionId: string;
+}): Promise<{ studyTips: StudyTipsPack; session: StudySession }> {
+  const session = await getRawUserStudySession(params.userId, params.sessionId);
+  if (!session) {
+    throw new Error('Session de révision introuvable.');
+  }
+
+  const langLabel = session.language === 'en' ? 'English' : 'French';
+  const systemPrompt = `You are Wapier Study AI, an expert academic tutor.
+Respond strictly in ${langLabel} with valid JSON matching the schema below.
+Build a concise, high-impact "studyTips" cheat-sheet for this course:
+- "formulas": 5-8 essential formulas (if math/physics/electronics/accounting) OR golden rules/definitions/methods (for other subjects), each with "label", "expression", and "whenToUse".
+- "tips": 4-6 practical exam & memorization tips with "title", "detail", and "category" ("method" | "exam" | "memory").
+- "commonMistakes": 3-5 classic student traps to avoid.
+
+Required JSON schema:
+{
+  "formulas": [{ "label": "...", "expression": "...", "whenToUse": "..." }],
+  "tips": [{ "title": "...", "detail": "...", "category": "method" | "exam" | "memory" }],
+  "commonMistakes": ["..."]
+}`;
+
+  const userPrompt = [
+    `MATIÈRE : ${session.subject}`,
+    `TITRE : ${session.title}`,
+    session.instructions ? `CONSIGNES : ${session.instructions}` : '',
+    session.summary ? `RÉSUMÉ : ${session.summary}` : '',
+    session.chapterCheck.length > 0
+      ? `CHAPITRES : ${session.chapterCheck.map((c) => c.chapter).join(', ')}`
+      : '',
+    session.courseContextExcerpt ? `EXTRAIT DU COURS :\n${session.courseContextExcerpt.slice(0, 14000)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const llmRes = await generateFreeJson({
+    systemPrompt,
+    userPrompt,
+    maxTokens: 2800,
+    temperature: 0.25,
+  });
+
+  if (!llmRes?.data) {
+    throw new Error('Les services IA sont temporairement occupés. Réessayez dans quelques secondes.');
+  }
+
+  const studyTips = normalizeStudyTips(llmRes.data);
+  session.studyTips = studyTips;
+  session.updatedAtMs = Date.now();
+  await persistSession(session);
+  return { studyTips, session: sanitizeSessionForClient(session) };
 }
 
 /**

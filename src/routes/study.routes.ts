@@ -6,6 +6,7 @@ import {
   buildStudyWorksheetHtml,
   deleteUserStudySession,
   generateDayExercises,
+  generateSessionStudyTips,
   generateStudySession,
   getUserStudySession,
   gradeStudyExercise,
@@ -50,6 +51,8 @@ studyRouter.post('/generate', async (req: AuthenticatedRequest, res: Response) =
       examDateMs: typeof body.examDateMs === 'number' ? body.examDateMs : null,
       dailyNotifications: Boolean(body.dailyNotifications),
       reminderHour: typeof body.reminderHour === 'number' ? body.reminderHour : 18,
+      dailyExerciseCount:
+        typeof body.dailyExerciseCount === 'number' ? body.dailyExerciseCount : undefined,
     });
     res.status(201).json({ session });
   } catch (err) {
@@ -146,6 +149,24 @@ studyRouter.post(
     }
   },
 );
+
+/**
+ * POST /api/study/sessions/:id/tips
+ * Génère la fiche Tips, formules clés et pièges fréquents pour une session existante.
+ */
+studyRouter.post('/sessions/:id/tips', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const result = await generateSessionStudyTips({
+      userId: req.userId!,
+      sessionId: String(req.params.id),
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = (err as Error).message || 'Erreur lors de la génération des tips.';
+    const status = msg.includes('introuvable') ? 404 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
 
 /**
  * POST /api/study/sessions/:id/grade
