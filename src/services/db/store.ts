@@ -993,8 +993,59 @@ class CloudflareBackedStore {
         [targetFolderName, fileId, userId],
       );
       await CloudflareD1.query(
-        `INSERT OR IGNORE INTO wapier_folders (user_id, folder_name) VALUES (?, ?);`,
-        [userId, targetFolderName],
+        `INSERT OR IGNORE INTO wapier_folders (user_id, folder_name, created_at) VALUES (?, ?, ?);`,
+        [userId, targetFolderName, Date.now()],
+      );
+      if (!hasRemainingInOld) {
+        await CloudflareD1.query(
+          `DELETE FROM wapier_folders WHERE user_id = ? AND folder_name = ?;`,
+          [userId, oldFolder],
+        );
+      }
+    }
+
+    return record;
+  }
+
+  public async updateFileClassification(
+    userId: string,
+    fileId: string,
+    next: { folderName: string; docType?: string },
+  ): Promise<StoredFileRecord | null> {
+    const userFiles = this.files.get(userId);
+    const record = userFiles?.get(fileId);
+    if (!record) return null;
+
+    const oldFolder = record.folderName;
+    const nextFolder = next.folderName;
+    const nextDocType = next.docType || record.docType;
+
+    record.folderName = nextFolder;
+    record.docType = nextDocType;
+
+    let userFolders = this.folders.get(userId);
+    if (!userFolders) {
+      userFolders = new Set();
+      this.folders.set(userId, userFolders);
+    }
+    userFolders.add(nextFolder);
+
+    const hasRemainingInOld = Array.from(userFiles!.values()).some(
+      (f) => f.folderName === oldFolder,
+    );
+    if (!hasRemainingInOld) {
+      userFolders.delete(oldFolder);
+    }
+
+    if (CloudflareD1.isConfigured()) {
+      await this.flushPendingRecordsToD1();
+      await CloudflareD1.query(
+        `UPDATE wapier_files SET folder_name = ?, doc_type = ? WHERE id = ? AND user_id = ?;`,
+        [nextFolder, nextDocType, fileId, userId],
+      );
+      await CloudflareD1.query(
+        `INSERT OR IGNORE INTO wapier_folders (user_id, folder_name, created_at) VALUES (?, ?, ?);`,
+        [userId, nextFolder, Date.now()],
       );
       if (!hasRemainingInOld) {
         await CloudflareD1.query(

@@ -3,8 +3,8 @@ import Groq from 'groq-sdk';
 
 import { ENV } from '../../config/env';
 
-const GROQ_MODELS = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b'] as const;
-const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'] as const;
+const GROQ_MODELS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'] as const;
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] as const;
 const CLOUDFLARE_AI_MODELS = [
   '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
   '@cf/meta/llama-3.1-8b-instruct-fast',

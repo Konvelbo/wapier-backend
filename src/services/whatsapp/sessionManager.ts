@@ -52,7 +52,7 @@ interface UserRuntimeSession {
 
 type AuthStartMode = 'restore' | 'qr' | 'pairing';
 
-const SYNC_CONCURRENCY = 4;
+const SYNC_CONCURRENCY = 2;
 
 let cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
 

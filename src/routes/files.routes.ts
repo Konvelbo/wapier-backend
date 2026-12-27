@@ -172,6 +172,70 @@ filesRouter.post('/import', async (req: AuthenticatedRequest, res: Response) => 
 });
 
 /**
+ * POST /api/files/reclassify
+ * Reclasse intelligemment tous les PDF existants de l'utilisateur avec le nouveau moteur IA
+ * (sépare les emplois du temps / programmes de la semaine, élimine les dossiers de groupe comme L1IST).
+ */
+filesRouter.post('/reclassify', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const pdfFiles = Store.listUserFiles(userId).filter(isPdfRecord);
+    let movedCount = 0;
+    const changes: Array<{ id: string; title: string; from: string; to: string }> = [];
+
+    for (const item of pdfFiles) {
+      const hasDiskFile = Boolean(item.tempPath && fs.existsSync(item.tempPath));
+      const buffer = hasDiskFile ? fs.readFileSync(item.tempPath) : Buffer.alloc(0);
+
+      const classification = await classifyWhatsAppDocument({
+        buffer,
+        mimeType: 'application/pdf',
+        isPdf: true,
+        originalFileName: `${item.cleanTitle || item.fileName}.pdf`,
+        caption: '',
+        sourceName: item.sourceName,
+        existingFolders: Store.listUserFolders(userId),
+      });
+
+      if (
+        !classification.ignore &&
+        classification.folderName &&
+        (classification.folderName !== item.folderName || classification.docType !== item.docType)
+      ) {
+        const previousFolder = item.folderName;
+        await Store.updateFileClassification(userId, item.id, {
+          folderName: classification.folderName,
+          docType: classification.docType,
+        });
+        if (classification.folderName !== previousFolder) {
+          movedCount++;
+          changes.push({
+            id: item.id,
+            title: item.cleanTitle,
+            from: previousFolder,
+            to: classification.folderName,
+          });
+        }
+      }
+    }
+
+    const updatedFiles = Store.listUserFiles(userId).filter(isPdfRecord);
+    const pdfFolderSet = new Set(updatedFiles.map((f) => f.folderName));
+    const folders = Store.listUserFolders(userId).filter((name) => pdfFolderSet.has(name));
+
+    res.json({
+      ok: true,
+      total: pdfFiles.length,
+      movedCount,
+      changes,
+      folders,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+/**
  * GET /api/files/folders
  * Liste les noms de dossiers personnalisés connus dans Cloudflare D1 pour guider l'IA.
  */
