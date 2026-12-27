@@ -1,5 +1,9 @@
 import { Response, Router } from 'express';
 import { AuthenticatedRequest, requireClerkUser } from '../middleware/clerkAuth';
+import {
+  fetchVerifiedClerkIdentity,
+  syncVerifiedClerkUserToD1,
+} from '../services/auth/clerkSync';
 import { hashPassword, verifyPassword } from '../services/auth/password';
 import { CloudflareD1 } from '../services/db/cloudflareD1';
 import { Store } from '../services/db/store';
@@ -8,37 +12,6 @@ import { ENV } from '../config/env';
 export const authRouter = Router();
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-interface ClerkUserVerificationResponse {
-  id?: string;
-  email_addresses?: Array<{
-    email_address?: string;
-    verification?: { status?: string } | null;
-  }>;
-}
-
-/**
- * Vérifie directement auprès de Clerk que l'utilisateur existe et que son adresse e-mail
- * a bien été vérifiée par code PIN (status === 'verified') avant toute écriture en base D1.
- */
-async function assertClerkEmailVerified(userId: string, cleanEmail: string): Promise<boolean> {
-  if (!ENV.CLERK_SECRET_KEY) return true;
-  const res = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(userId)}`, {
-    headers: {
-      Authorization: `Bearer ${ENV.CLERK_SECRET_KEY}`,
-      'Content-Type': 'application/json',
-    },
-  });
-  if (!res.ok) return false;
-  const data = (await res.json()) as ClerkUserVerificationResponse;
-  const emails = Array.isArray(data?.email_addresses) ? data.email_addresses : [];
-  return emails.some(
-    (entry) =>
-      typeof entry.email_address === 'string' &&
-      entry.email_address.trim().toLowerCase() === cleanEmail &&
-      entry.verification?.status === 'verified',
-  );
-}
 
 /**
  * POST /api/auth/register
@@ -71,8 +44,8 @@ authRouter.post('/register', async (req, res) => {
     const finalUserId = userId.trim();
 
     // Règle de sécurité : refuser toute inscription en base tant que l'e-mail n'est pas vérifié par PIN
-    const isVerified = await assertClerkEmailVerified(finalUserId, cleanEmail);
-    if (!isVerified) {
+    const verified = await fetchVerifiedClerkIdentity(finalUserId, cleanEmail);
+    if (ENV.CLERK_SECRET_KEY && !verified) {
       res.status(403).json({
         error:
           'Compte non vérifié : le compte ne peut être enregistré en base de données qu’après saisie du code PIN.',
@@ -99,6 +72,39 @@ authRouter.post('/register', async (req, res) => {
   } catch (err) {
     console.error('[Auth Backend] Erreur inscription :', err);
     res.status(500).json({ error: 'Erreur lors de l’enregistrement de l’utilisateur.' });
+  }
+});
+
+/**
+ * POST /api/auth/sync-oauth
+ * Synchronise (ou recrée après suppression manuelle) un compte connecté et vérifié
+ * (Google OAuth / Clerk) directement dans Cloudflare D1 `wapier_users`.
+ */
+authRouter.post('/sync-oauth', requireClerkUser, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const identity = await syncVerifiedClerkUserToD1(userId, { forceD1Write: true });
+    if (!identity) {
+      res.status(403).json({
+        error: 'Compte non vérifié auprès de Clerk : synchronisation Cloudflare D1 refusée.',
+      });
+      return;
+    }
+
+    console.log(
+      `[Auth Backend] Compte vérifié (Google/Clerk) synchronisé dans Cloudflare D1 : ${identity.email} (${identity.userId})`,
+    );
+
+    res.status(200).json({
+      ok: true,
+      synced: true,
+      userId: identity.userId,
+      email: identity.email,
+      name: identity.name,
+    });
+  } catch (err) {
+    console.error('[Auth Backend] Erreur sync OAuth -> D1 :', err);
+    res.status(500).json({ error: 'Impossible de synchroniser le compte dans Cloudflare D1.' });
   }
 });
 

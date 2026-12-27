@@ -269,6 +269,42 @@ class CloudflareBackedStore {
     return this.getOrCreateUserSettings(userId);
   }
 
+  public hasKnownUser(userId: string): boolean {
+    const u = this.users.get(userId);
+    return Boolean(u && u.email);
+  }
+
+  /**
+   * Enregistre ou recrée un utilisateur vérifié (Google OAuth / Clerk vérifié)
+   * directement dans Cloudflare D1 `wapier_users` (même s'il avait été supprimé en base).
+   */
+  public async upsertVerifiedOAuthUser(
+    userId: string,
+    payload: {
+      email: string;
+      name?: string | null;
+      activity?: string | null;
+      studyField?: string | null;
+      studyYear?: string | null;
+    },
+  ): Promise<void> {
+    const s = this.getOrCreateUserSettings(userId);
+    s.email = payload.email.trim().toLowerCase();
+    if (payload.name) {
+      s.name = payload.name.trim();
+    }
+    if (payload.activity && !s.activity) {
+      s.activity = payload.activity.trim();
+    }
+    if (payload.studyField && !s.studyField) {
+      s.studyField = payload.studyField.trim();
+    }
+    if (payload.studyYear && !s.studyYear) {
+      s.studyYear = payload.studyYear.trim();
+    }
+    await this.persistUserSettingsToD1(userId);
+  }
+
   private async persistUserSettingsToD1(userId: string): Promise<void> {
     if (!CloudflareD1.isConfigured()) return;
     const s = this.getOrCreateUserSettings(userId);

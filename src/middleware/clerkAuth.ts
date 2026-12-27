@@ -1,6 +1,8 @@
 import { verifyToken } from '@clerk/backend';
 import { NextFunction, Request, Response } from 'express';
 import { ENV } from '../config/env';
+import { syncVerifiedClerkUserToD1 } from '../services/auth/clerkSync';
+import { Store } from '../services/db/store';
 
 export interface AuthenticatedRequest extends Request {
   userId?: string;
@@ -43,6 +45,12 @@ export async function requireClerkUser(
     }
 
     req.userId = payload.sub;
+
+    // Auto-réparation : si un utilisateur vérifié (ex. Google OAuth) n'est pas encore en mémoire/D1, le synchroniser
+    if (!Store.hasKnownUser(payload.sub)) {
+      void syncVerifiedClerkUserToD1(payload.sub, { forceD1Write: true });
+    }
+
     next();
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Session expirée ou invalide';
