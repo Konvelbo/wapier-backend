@@ -238,13 +238,22 @@ function normalizeDailyExerciseCount(raw: unknown): number {
 function cleanLatexToReadableMath(input: string): string {
   let out = String(input || '').trim();
   if (!out) return '';
-  // Convertir les fractions LaTeX simples ou imbriquées : \frac{a}{b} -> (a) / (b)
-  for (let i = 0; i < 3; i++) {
-    out = out.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1) / ($2)');
-  }
+  // 1. Nettoyer d'abord les accolades internes (indices, exposants, \text) avant \frac
   out = out
     .replace(/\\text\{([^{}]*)\}/g, ' $1 ')
     .replace(/\\mathrm\{([^{}]*)\}/g, '$1')
+    .replace(/_\{([^{}]+)\}/g, '_$1')
+    .replace(/\^\{2\}/g, '²')
+    .replace(/\^\{3\}/g, '³')
+    .replace(/\^\{([^{}]+)\}/g, '^$1')
+    .replace(/\\,|\\;|\\:|\\!/g, ' ');
+  // 2. Convertir les fractions LaTeX simples ou imbriquées : \frac{a}{b} -> (a) / (b)
+  for (let i = 0; i < 4; i++) {
+    out = out
+      .replace(/([A-Za-z0-9_)])\s*\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '$1 × ($2) / ($3)')
+      .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1) / ($2)');
+  }
+  out = out
     .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
     .replace(/\\times/g, ' × ')
     .replace(/\\cdot/g, ' · ')
@@ -264,12 +273,8 @@ function cleanLatexToReadableMath(input: string): string {
     .replace(/\\theta/g, 'θ')
     .replace(/\\mu/g, 'μ')
     .replace(/\\infty/g, '∞')
-    .replace(/\\,|\\;|\\:|\\!/g, ' ')
-    .replace(/_\{([^{}]+)\}/g, '_$1')
-    .replace(/\^\{2\}/g, '²')
-    .replace(/\^\{3\}/g, '³')
-    .replace(/\^\{([^{}]+)\}/g, '^$1')
     .replace(/\$/g, '')
+    .replace(/\s*=\s*/g, ' = ')
     .replace(/\s+/g, ' ')
     .trim();
   return out;
