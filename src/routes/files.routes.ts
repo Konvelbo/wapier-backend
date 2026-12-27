@@ -55,6 +55,7 @@ filesRouter.get('/', (req: AuthenticatedRequest, res: Response) => {
     files,
     folders,
     deviceFolderUri: settings.deviceFolderUri,
+    storageMode: settings.storageMode || 'cloud_only',
   });
 });
 
@@ -265,15 +266,37 @@ filesRouter.post('/folders', async (req: AuthenticatedRequest, res: Response) =>
 
 /**
  * PATCH /api/files/settings
- * Enregistre la préférence du dossier téléphone dans Cloudflare D1 (`wapier_users`).
+ * Enregistre le mode de stockage (`cloud_only` par défaut ou `cloud_and_phone` double stockage)
+ * et le dossier du téléphone dans Cloudflare D1 (`wapier_users`).
  */
 filesRouter.patch('/settings', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.userId!;
-    const deviceFolderUri =
-      req.body?.deviceFolderUri === null ? null : String(req.body?.deviceFolderUri || '');
-    await Store.saveUserDeviceFolder(userId, deviceFolderUri || null);
-    res.json({ ok: true, deviceFolderUri: Store.getUserSettings(userId).deviceFolderUri });
+    const body = req.body || {};
+    const updatePayload: {
+      storageMode?: 'cloud_only' | 'cloud_and_phone';
+      deviceFolderUri?: string | null;
+    } = {};
+
+    if (body.storageMode !== undefined) {
+      if (body.storageMode !== 'cloud_only' && body.storageMode !== 'cloud_and_phone') {
+        res.status(400).json({ error: 'Mode de stockage invalide (cloud_only ou cloud_and_phone).' });
+        return;
+      }
+      updatePayload.storageMode = body.storageMode;
+    }
+
+    if (body.deviceFolderUri !== undefined) {
+      updatePayload.deviceFolderUri =
+        body.deviceFolderUri === null ? null : String(body.deviceFolderUri || '') || null;
+    }
+
+    const saved = await Store.saveUserStorageSettings(userId, updatePayload);
+    res.json({
+      ok: true,
+      deviceFolderUri: saved.deviceFolderUri,
+      storageMode: saved.storageMode,
+    });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }

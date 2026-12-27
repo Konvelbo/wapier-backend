@@ -9,11 +9,14 @@ import {
 } from '../../types/models';
 import { CloudflareD1 } from './cloudflareD1';
 
+export type StorageMode = 'cloud_only' | 'cloud_and_phone';
+
 interface UserSettingsRecord {
   waPhone: string | null;
   filter: SyncDateFilter | null;
   liveMode: boolean;
   deviceFolderUri: string | null;
+  storageMode: StorageMode;
   email?: string | null;
   passwordHash?: string | null;
   name?: string | null;
@@ -177,6 +180,7 @@ class CloudflareBackedStore {
             : null,
         liveMode: Boolean(u.live_mode),
         deviceFolderUri: u.device_folder_uri || null,
+        storageMode: u.storage_mode === 'cloud_and_phone' ? 'cloud_and_phone' : 'cloud_only',
       });
     }
 
@@ -259,6 +263,7 @@ class CloudflareBackedStore {
         filter: null,
         liveMode: false,
         deviceFolderUri: null,
+        storageMode: 'cloud_only',
       };
       this.users.set(userId, settings);
     }
@@ -309,8 +314,8 @@ class CloudflareBackedStore {
     if (!CloudflareD1.isConfigured()) return;
     const s = this.getOrCreateUserSettings(userId);
     await CloudflareD1.query(
-      `INSERT INTO wapier_users (user_id, email, password_hash, name, activity, study_field, study_year, wa_phone, sync_start_ms, sync_end_ms, live_mode, device_folder_uri, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO wapier_users (user_id, email, password_hash, name, activity, study_field, study_year, wa_phone, sync_start_ms, sync_end_ms, live_mode, device_folder_uri, storage_mode, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          email = COALESCE(excluded.email, wapier_users.email),
          password_hash = COALESCE(excluded.password_hash, wapier_users.password_hash),
@@ -323,6 +328,7 @@ class CloudflareBackedStore {
          sync_end_ms = excluded.sync_end_ms,
          live_mode = excluded.live_mode,
          device_folder_uri = excluded.device_folder_uri,
+         storage_mode = excluded.storage_mode,
          updated_at = excluded.updated_at;`,
       [
         userId,
@@ -337,6 +343,7 @@ class CloudflareBackedStore {
         s.filter ? s.filter.endDateMs : null,
         s.liveMode ? 1 : 0,
         s.deviceFolderUri,
+        s.storageMode || 'cloud_only',
         Date.now(),
       ],
     );
@@ -453,6 +460,27 @@ class CloudflareBackedStore {
     const s = this.getOrCreateUserSettings(userId);
     s.deviceFolderUri = folderUri;
     await this.persistUserSettingsToD1(userId);
+  }
+
+  public async saveUserStorageSettings(
+    userId: string,
+    payload: {
+      storageMode?: StorageMode;
+      deviceFolderUri?: string | null;
+    },
+  ): Promise<{ storageMode: StorageMode; deviceFolderUri: string | null }> {
+    const s = this.getOrCreateUserSettings(userId);
+    if (payload.storageMode === 'cloud_only' || payload.storageMode === 'cloud_and_phone') {
+      s.storageMode = payload.storageMode;
+    }
+    if (payload.deviceFolderUri !== undefined) {
+      s.deviceFolderUri = payload.deviceFolderUri ? payload.deviceFolderUri.trim() : null;
+    }
+    await this.persistUserSettingsToD1(userId);
+    return {
+      storageMode: s.storageMode,
+      deviceFolderUri: s.deviceFolderUri,
+    };
   }
 
   public upsertDiscoveredSource(

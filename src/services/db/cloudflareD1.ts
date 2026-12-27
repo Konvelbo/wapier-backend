@@ -19,6 +19,7 @@ export interface D1UserRow {
   sync_end_ms: number | null;
   live_mode: number;
   device_folder_uri: string | null;
+  storage_mode: string | null;
   updated_at: number;
 }
 
@@ -129,6 +130,7 @@ export const CloudflareD1 = {
         sync_end_ms INTEGER,
         live_mode INTEGER NOT NULL DEFAULT 0,
         device_folder_uri TEXT,
+        storage_mode TEXT NOT NULL DEFAULT 'cloud_only',
         updated_at INTEGER NOT NULL
       );
     `);
@@ -161,6 +163,13 @@ export const CloudflareD1 = {
     }
     try {
       await CloudflareD1.query(`ALTER TABLE wapier_users ADD COLUMN study_year TEXT;`);
+    } catch {
+      // Ignorer si la colonne existe déjà
+    }
+    try {
+      await CloudflareD1.query(
+        `ALTER TABLE wapier_users ADD COLUMN storage_mode TEXT DEFAULT 'cloud_only';`,
+      );
     } catch {
       // Ignorer si la colonne existe déjà
     }
