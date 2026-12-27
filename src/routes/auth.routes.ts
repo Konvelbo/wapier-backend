@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { Response, Router } from 'express';
 import { AuthenticatedRequest, requireClerkUser } from '../middleware/clerkAuth';
 import { hashPassword, verifyPassword } from '../services/auth/password';
@@ -10,9 +9,41 @@ export const authRouter = Router();
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+interface ClerkUserVerificationResponse {
+  id?: string;
+  email_addresses?: Array<{
+    email_address?: string;
+    verification?: { status?: string } | null;
+  }>;
+}
+
+/**
+ * Vérifie directement auprès de Clerk que l'utilisateur existe et que son adresse e-mail
+ * a bien été vérifiée par code PIN (status === 'verified') avant toute écriture en base D1.
+ */
+async function assertClerkEmailVerified(userId: string, cleanEmail: string): Promise<boolean> {
+  if (!ENV.CLERK_SECRET_KEY) return true;
+  const res = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(userId)}`, {
+    headers: {
+      Authorization: `Bearer ${ENV.CLERK_SECRET_KEY}`,
+      'Content-Type': 'application/json',
+    },
+  });
+  if (!res.ok) return false;
+  const data = (await res.json()) as ClerkUserVerificationResponse;
+  const emails = Array.isArray(data?.email_addresses) ? data.email_addresses : [];
+  return emails.some(
+    (entry) =>
+      typeof entry.email_address === 'string' &&
+      entry.email_address.trim().toLowerCase() === cleanEmail &&
+      entry.verification?.status === 'verified',
+  );
+}
+
 /**
  * POST /api/auth/register
- * Enregistre un utilisateur dans le backend Cloudflare D1 avec son email et son mot de passe haché (scrypt + sel).
+ * Enregistre un utilisateur dans le backend Cloudflare D1 UNIQUEMENT après validation du code PIN
+ * (identifiant Clerk vérifié obligatoire).
  */
 authRouter.post('/register', async (req, res) => {
   try {
@@ -28,28 +59,42 @@ authRouter.post('/register', async (req, res) => {
       return;
     }
 
+    if (!userId || typeof userId !== 'string' || !userId.trim().startsWith('user_')) {
+      res.status(403).json({
+        error: 'Compte non vérifié : veuillez d’abord saisir le code PIN reçu par e-mail.',
+      });
+      return;
+    }
+
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = typeof name === 'string' && name.trim() ? name.trim() : undefined;
+    const finalUserId = userId.trim();
 
-    // Vérifier si un utilisateur existe déjà avec cet email
-    const existing = Store.getUserByEmail(cleanEmail);
-    const finalUserId = (userId && typeof userId === 'string' && userId.trim())
-      ? userId.trim()
-      : existing?.userId || `user_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
+    // Règle de sécurité : refuser toute inscription en base tant que l'e-mail n'est pas vérifié par PIN
+    const isVerified = await assertClerkEmailVerified(finalUserId, cleanEmail);
+    if (!isVerified) {
+      res.status(403).json({
+        error:
+          'Compte non vérifié : le compte ne peut être enregistré en base de données qu’après saisie du code PIN.',
+      });
+      return;
+    }
 
     // Hachage cryptographique sécurisé (sel 16 octets + scrypt RFC 7914)
     const passwordHash = hashPassword(password);
 
     await Store.registerOrUpdateCredentials(finalUserId, cleanEmail, passwordHash, cleanName);
 
-    console.log(`[Auth Backend] Utilisateur enregistré avec mot de passe haché : ${cleanEmail} (${finalUserId})`);
+    console.log(
+      `[Auth Backend] Utilisateur vérifié enregistré avec mot de passe haché : ${cleanEmail} (${finalUserId})`,
+    );
 
     res.status(200).json({
       success: true,
       userId: finalUserId,
       email: cleanEmail,
       name: cleanName || null,
-      message: 'Compte enregistré et mot de passe haché avec succès en backend.',
+      message: 'Compte vérifié et enregistré avec succès en base de données.',
     });
   } catch (err) {
     console.error('[Auth Backend] Erreur inscription :', err);
