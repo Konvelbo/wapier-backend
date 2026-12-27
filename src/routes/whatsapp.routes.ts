@@ -19,6 +19,20 @@ whatsappRouter.get('/status', (req: AuthenticatedRequest, res: Response) => {
 });
 
 /**
+ * POST /api/whatsapp/qr
+ * Démarre une liaison WhatsApp par QR Code (image Data URL + chaîne QR brute).
+ */
+whatsappRouter.post('/qr', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const result = await SessionManager.requestQrCode(userId);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+/**
  * POST /api/whatsapp/pair
  * Génère le code d'appairage à 8 caractères à partir du numéro de téléphone WhatsApp.
  */

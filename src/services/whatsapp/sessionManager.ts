@@ -1,6 +1,8 @@
 import { Boom } from '@hapi/boom';
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   jidNormalizedUser,
   useMultiFileAuthState,
   WAMessage,
@@ -10,6 +12,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import pino from 'pino';
+import QRCode from 'qrcode';
 
 import { ENV } from '../../config/env';
 import {
@@ -37,6 +40,9 @@ interface UserRuntimeSession {
   status: WhatsAppStatus;
   phoneNumber: string | null;
   pairingCode: string | null;
+  qrCode: string | null;
+  qrDataUrl: string | null;
+  qrUpdatedAtMs: number | null;
   lastError: string | null;
   selfJid: string | null;
   contactNames: Map<string, string>;
@@ -44,11 +50,50 @@ interface UserRuntimeSession {
   progress: SyncProgress;
 }
 
+type AuthStartMode = 'restore' | 'qr' | 'pairing';
+
 const SYNC_CONCURRENCY = 4;
+
+let cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
+
+async function getLatestWaVersion(): Promise<[number, number, number] | undefined> {
+  const now = Date.now();
+  if (cachedWaVersion && now - cachedWaVersion.fetchedAt < 60 * 60 * 1000) {
+    return cachedWaVersion.version;
+  }
+  try {
+    const res = await Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('wa_version_timeout')), 4500),
+      ),
+    ]);
+    if (res?.version && res.version.length === 3) {
+      cachedWaVersion = { version: res.version, fetchedAt: now };
+      return res.version;
+    }
+  } catch (err) {
+    console.warn('[WhatsApp] Fallback version Baileys par défaut :', (err as Error).message);
+  }
+  return cachedWaVersion?.version;
+}
+
+async function renderQrDataUrl(rawQr: string): Promise<string> {
+  return QRCode.toDataURL(rawQr, {
+    width: 340,
+    margin: 2,
+    errorCorrectionLevel: 'M',
+    color: {
+      dark: '#0F3D2E',
+      light: '#FFFFFF',
+    },
+  });
+}
 
 class WhatsAppSessionManager {
   private sessions = new Map<string, UserRuntimeSession>();
   private inFlightLocks = new Set<string>();
+  private pendingD1RestoreChecks = new Set<string>();
 
   private getOrCreateRuntime(userId: string): UserRuntimeSession {
     let runtime = this.sessions.get(userId);
@@ -59,6 +104,9 @@ class WhatsAppSessionManager {
         status: 'disconnected',
         phoneNumber: saved.waPhone,
         pairingCode: null,
+        qrCode: null,
+        qrDataUrl: null,
+        qrUpdatedAtMs: null,
         lastError: null,
         selfJid: null,
         contactNames: new Map(),
@@ -100,11 +148,9 @@ class WhatsAppSessionManager {
     return (rawPhone || '').replace(/\D/g, '');
   }
 
-  private pendingD1RestoreChecks = new Set<string>();
-
   /**
    * Reconnecte automatiquement au démarrage tous les utilisateurs dont la session WhatsApp
-   * est sauvegardée dans Cloudflare D1 (indispensable sur un disque éphémère comme Hugging Face).
+   * est sauvegardée dans Cloudflare D1.
    */
   public async restorePersistedSessions(): Promise<void> {
     const userIds = await listUsersWithStoredD1Auth();
@@ -113,7 +159,7 @@ class WhatsAppSessionManager {
     for (const userId of userIds) {
       const runtime = this.getOrCreateRuntime(userId);
       if (runtime.status === 'disconnected' && !runtime.sock) {
-        void this.startSocket(userId, null).catch((err) => {
+        void this.startSocket(userId, 'restore', null).catch((err) => {
           console.warn(`[WhatsApp/Restore/${userId}]`, (err as Error).message);
         });
       }
@@ -128,13 +174,13 @@ class WhatsAppSessionManager {
     const authDir = this.getSessionFolder(userId);
     if (runtime.status === 'disconnected' && !runtime.sock) {
       if (fs.existsSync(path.join(authDir, 'creds.json'))) {
-        void this.startSocket(userId, null);
+        void this.startSocket(userId, 'restore', null).catch(() => {});
       } else if (CloudflareD1.isConfigured() && !this.pendingD1RestoreChecks.has(userId)) {
         this.pendingD1RestoreChecks.add(userId);
         void hasStoredD1Auth(userId)
           .then((exists) => {
             if (exists && runtime.status === 'disconnected' && !runtime.sock) {
-              void this.startSocket(userId, null);
+              void this.startSocket(userId, 'restore', null).catch(() => {});
             }
           })
           .finally(() => {
@@ -147,10 +193,37 @@ class WhatsAppSessionManager {
       status: runtime.status,
       phoneNumber: runtime.phoneNumber,
       pairingCode: runtime.pairingCode,
+      qrCode: runtime.qrCode,
+      qrDataUrl: runtime.qrDataUrl,
+      qrUpdatedAtMs: runtime.qrUpdatedAtMs,
       lastError: runtime.lastError,
       progress: runtime.progress,
       activeFilter: saved.filter,
       pendingDownloadsCount: Store.listPendingDownloads(userId).length,
+    };
+  }
+
+  /**
+   * Démarre une liaison par QR Code (méthode la plus fiable et rapide) et renvoie
+   * la chaîne QR + une image PNG Data URL prête à afficher sur mobile et web.
+   */
+  public async requestQrCode(
+    userId: string,
+  ): Promise<{ qrCode: string | null; qrDataUrl: string | null; status: WhatsAppStatus }> {
+    await this.disconnect(userId, true);
+
+    const runtime = this.getOrCreateRuntime(userId);
+    runtime.pairingCode = null;
+    runtime.qrCode = null;
+    runtime.qrDataUrl = null;
+    runtime.qrUpdatedAtMs = null;
+    runtime.lastError = null;
+
+    const result = await this.startSocket(userId, 'qr', null);
+    return {
+      qrCode: result === 'CONNECTED' ? null : runtime.qrCode,
+      qrDataUrl: result === 'CONNECTED' ? null : runtime.qrDataUrl,
+      status: runtime.status,
     };
   }
 
@@ -165,19 +238,26 @@ class WhatsAppSessionManager {
       );
     }
 
-    // Réinitialiser toute ancienne session non valide avant un nouvel appairage
+    // Réinitialiser proprement toute ancienne session avant un nouvel appairage
     await this.disconnect(userId, true);
 
     await Store.upsertUserPhone(userId, digits);
     const runtime = this.getOrCreateRuntime(userId);
     runtime.phoneNumber = digits;
     runtime.pairingCode = null;
+    runtime.qrCode = null;
+    runtime.qrDataUrl = null;
+    runtime.qrUpdatedAtMs = null;
     runtime.lastError = null;
 
-    return await this.startSocket(userId, digits);
+    return await this.startSocket(userId, 'pairing', digits);
   }
 
-  private async startSocket(userId: string, phoneForPairing: string | null): Promise<string> {
+  private async startSocket(
+    userId: string,
+    mode: AuthStartMode,
+    phoneForPairing: string | null,
+  ): Promise<string> {
     const runtime = this.getOrCreateRuntime(userId);
     if (runtime.reconnectTimer) {
       clearTimeout(runtime.reconnectTimer);
@@ -194,24 +274,28 @@ class WhatsAppSessionManager {
 
     const authDir = this.getSessionFolder(userId);
     fs.mkdirSync(authDir, { recursive: true });
-    const { state, saveCreds } = CloudflareD1.isConfigured()
-      ? await useD1AuthState(userId)
-      : await useMultiFileAuthState(authDir);
 
-    runtime.status = phoneForPairing ? 'pairing' : 'connecting';
+    const [{ state, saveCreds }, waVersion] = await Promise.all([
+      CloudflareD1.isConfigured() ? useD1AuthState(userId) : useMultiFileAuthState(authDir),
+      getLatestWaVersion(),
+    ]);
+
+    runtime.status = mode === 'restore' ? 'connecting' : 'pairing';
 
     const sock = makeWASocket({
+      ...(waVersion ? { version: waVersion } : {}),
       auth: state,
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
-      browser: ['Ubuntu', 'Chrome', '20.0.04'],
+      browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: true,
+      connectTimeoutMs: 30_000,
     });
 
     runtime.sock = sock;
     sock.ev.on('creds.update', saveCreds);
 
-    // Résolution des noms de contacts et conversations pour un affichage propre sur mobile
+    // Résolution des noms de contacts et conversations
     sock.ev.on('contacts.upsert', (contacts) => {
       for (const c of contacts) {
         if (!c.id || c.id.endsWith('@lid') || c.id === 'status@broadcast') continue;
@@ -260,7 +344,13 @@ class WhatsAppSessionManager {
         if (chat.name) {
           const isGroup = normJid.endsWith('@g.us');
           runtime.contactNames.set(normJid, chat.name.trim());
-          Store.upsertDiscoveredSource(userId, normJid, chat.name.trim(), isGroup ? 'group' : 'contact', false);
+          Store.upsertDiscoveredSource(
+            userId,
+            normJid,
+            chat.name.trim(),
+            isGroup ? 'group' : 'contact',
+            false,
+          );
         }
       }
     });
@@ -300,34 +390,39 @@ class WhatsAppSessionManager {
       let pairingRequested = false;
       let settled = false;
 
-      const finishResolve = (code: string) => {
+      const finishResolve = (val: string) => {
         if (!settled) {
           settled = true;
-          if (pairTimeout) clearTimeout(pairTimeout);
+          if (handshakeTimeout) clearTimeout(handshakeTimeout);
           if (backupTimer) clearTimeout(backupTimer);
-          resolve(code);
+          resolve(val);
         }
       };
 
       const finishReject = (err: Error) => {
         if (!settled) {
           settled = true;
-          if (pairTimeout) clearTimeout(pairTimeout);
+          if (handshakeTimeout) clearTimeout(handshakeTimeout);
           if (backupTimer) clearTimeout(backupTimer);
           reject(err);
         }
       };
 
-      const pairTimeout = phoneForPairing
-        ? setTimeout(() => {
-            finishReject(
-              new Error('Délai dépassé lors de la demande du code WhatsApp. Vérifiez votre numéro et réessayez.'),
-            );
-          }, 20000)
-        : null;
+      const handshakeTimeout =
+        mode !== 'restore'
+          ? setTimeout(() => {
+              finishReject(
+                new Error(
+                  mode === 'qr'
+                    ? 'Délai dépassé pour obtenir le QR Code WhatsApp. Réessayez.'
+                    : 'Délai dépassé lors de la demande du code WhatsApp. Essayez plutôt le QR Code.',
+                ),
+              );
+            }, 22_000)
+          : null;
 
       const triggerPairing = async () => {
-        if (pairingRequested || settled || !phoneForPairing) return;
+        if (pairingRequested || settled || mode !== 'pairing' || !phoneForPairing) return;
         pairingRequested = true;
         try {
           const rawCode = await sock.requestPairingCode(phoneForPairing);
@@ -346,8 +441,25 @@ class WhatsAppSessionManager {
       sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
 
-        // Déclencheur 1 : Dès que le handshake Noise est prêt (émission de `qr`) et non enregistré
+        // Mode QR Code : Baileys émet une nouvelle chaîne `qr` toutes les ~20s jusqu'au scan
+        if (qr && mode === 'qr') {
+          try {
+            const dataUrl = await renderQrDataUrl(qr);
+            runtime.qrCode = qr;
+            runtime.qrDataUrl = dataUrl;
+            runtime.qrUpdatedAtMs = Date.now();
+            runtime.status = 'pairing';
+            runtime.lastError = null;
+            finishResolve(qr);
+          } catch (err) {
+            runtime.lastError = (err as Error).message;
+            finishReject(new Error('Impossible de générer l’image QR Code.'));
+          }
+        }
+
+        // Mode Code à 8 chiffres : déclenchement dès que le handshake Noise est prêt (`qr`)
         if (
+          mode === 'pairing' &&
           phoneForPairing &&
           !sock.authState.creds.registered &&
           !pairingRequested &&
@@ -361,16 +473,24 @@ class WhatsAppSessionManager {
         if (connection === 'open') {
           runtime.status = 'connected';
           runtime.pairingCode = null;
+          runtime.qrCode = null;
+          runtime.qrDataUrl = null;
+          runtime.qrUpdatedAtMs = null;
           runtime.lastError = null;
 
           if (sock.user?.id) {
             runtime.selfJid = jidNormalizedUser(sock.user.id);
+            const detectedDigits = runtime.selfJid.split('@')[0].replace(/\D/g, '');
+            if (detectedDigits.length >= 8) {
+              runtime.phoneNumber = detectedDigits;
+              await Store.upsertUserPhone(userId, detectedDigits);
+            }
             Store.upsertDiscoveredSource(
               userId,
               runtime.selfJid,
               'Mes messages personnels (Moi-même)',
               'self',
-              true, // Activé par défaut pour pouvoir s'envoyer des fichiers à trier !
+              true,
             );
           }
 
@@ -379,39 +499,51 @@ class WhatsAppSessionManager {
         } else if (connection === 'close') {
           const statusCode = new Boom(lastDisconnect?.error as Error)?.output?.statusCode;
           const loggedOut = statusCode === DisconnectReason.loggedOut;
+          const restartRequired = statusCode === DisconnectReason.restartRequired;
+          const hasAuthIdentity = Boolean(sock.authState.creds.registered || sock.authState.creds.me?.id);
 
           if (loggedOut) {
             runtime.status = 'disconnected';
             runtime.pairingCode = null;
-            this.wipeAuthFiles(userId);
-          } else if (sock.authState.creds.registered) {
+            runtime.qrCode = null;
+            runtime.qrDataUrl = null;
+            runtime.qrUpdatedAtMs = null;
+            await this.wipeAuthFiles(userId);
+          } else if (restartRequired || hasAuthIdentity) {
+            // Après un scan QR ou validation de code, WhatsApp exige un redémarrage rapide (515)
             runtime.status = 'connecting';
+            runtime.pairingCode = null;
+            runtime.qrCode = null;
+            runtime.qrDataUrl = null;
+            const delayMs = restartRequired ? 500 : 3500;
             runtime.reconnectTimer = setTimeout(() => {
-              void this.startSocket(userId, null);
-            }, 4000);
+              void this.startSocket(userId, 'restore', null).catch(() => {});
+            }, delayMs);
           } else {
             runtime.status = 'disconnected';
+            runtime.qrCode = null;
+            runtime.qrDataUrl = null;
           }
 
-          // Si la connexion se coupe avant d'obtenir le code d'appairage
-          if (!settled && phoneForPairing) {
+          if (!settled && mode !== 'restore') {
             const errDetail =
-              (lastDisconnect?.error as Error)?.message || `Code déconnexion ${statusCode || 'inconnu'}`;
+              (lastDisconnect?.error as Error)?.message || `Code ${statusCode || 'inconnu'}`;
             finishReject(
-              new Error(`Connexion au serveur WhatsApp interrompue (${errDetail}). Veuillez réappuyer pour réessayer.`),
+              new Error(`Connexion au serveur WhatsApp interrompue (${errDetail}). Réessayez.`),
             );
           }
         }
       });
 
-      // Déclencheur 2 (Secours) : Si 'qr' tarde mais que le socket est initialisé
-      const backupTimer = phoneForPairing
-        ? setTimeout(() => {
-            if (!pairingRequested && !settled && !sock.authState.creds.registered) {
-              void triggerPairing();
-            }
-          }, 3500)
-        : null;
+      // Déclencheur de secours uniquement pour le mode code à 8 chiffres
+      const backupTimer =
+        mode === 'pairing' && phoneForPairing
+          ? setTimeout(() => {
+              if (!pairingRequested && !settled && !sock.authState.creds.registered) {
+                void triggerPairing();
+              }
+            }, 3500)
+          : null;
     });
   }
 
@@ -463,7 +595,6 @@ class WhatsAppSessionManager {
     const indexed = MediaIndex.indexMessageIfMedia(userId, normalizedMsg, resolvedName, type);
     if (!indexed || !isLiveEvent) return;
 
-    // Si l'utilisateur est en mode "Du X à maintenant" (liveMode = true) et que la source est cochée
     const settings = Store.getUserSettings(userId);
     const activeJids = Store.getActiveJids(userId);
     if (
@@ -476,17 +607,11 @@ class WhatsAppSessionManager {
     }
   }
 
-  /**
-   * Aperçu instantané (0 appel IA) du nombre de fichiers présents sur la période choisie.
-   */
   public previewSyncCount(userId: string, filter: SyncDateFilter): number {
     const activeJids = Store.getActiveJids(userId);
     return MediaIndex.filterBySourcesAndDates(userId, activeJids, filter).length;
   }
 
-  /**
-   * Lance le tri IA uniquement sur les groupes/contacts cochés et la plage [Date X -> Date Y / Maintenant].
-   */
   public async startTargetedSync(userId: string, filter: SyncDateFilter): Promise<{ queued: number }> {
     const runtime = this.getOrCreateRuntime(userId);
     if (!runtime.sock || runtime.status !== 'connected') {
@@ -511,7 +636,6 @@ class WhatsAppSessionManager {
       mode: filter.endDateMs === null ? 'live_from_date' : 'range_fixed',
     };
 
-    // Exécution parallèle (pool de 4 workers simultanés, zéro pause artificielle)
     void (async () => {
       let cursor = 0;
       const workerCount = Math.min(SYNC_CONCURRENCY, Math.max(1, envelopes.length));
@@ -547,12 +671,10 @@ class WhatsAppSessionManager {
   ): Promise<void> {
     if (!runtime.sock || !env.isPdf) return;
 
-    // 1. Déduplication O(1) AVANT téléchargement via messageId ou fileSha256 natif WhatsApp (0 Mo téléchargé)
     if (Store.isAlreadyProcessed(userId, env.messageId, env.preDownloadHash || null)) {
       return;
     }
 
-    // Verrou en vol pour éviter que 2 workers parallèles téléchargent le même PDF transféré dans 2 groupes
     const lockKey = `${userId}:${env.preDownloadHash || env.messageId}`;
     if (this.inFlightLocks.has(lockKey)) {
       return;
@@ -627,22 +749,26 @@ class WhatsAppSessionManager {
     }
   }
 
-  private wipeAuthFiles(userId: string): void {
+  private async wipeAuthFiles(userId: string): Promise<void> {
     const authDir = this.getSessionFolder(userId);
     if (fs.existsSync(authDir)) {
       try {
         fs.rmSync(authDir, { recursive: true, force: true });
       } catch (_) {}
     }
-    void wipeD1AuthState(userId);
+    await wipeD1AuthState(userId);
   }
 
   public async disconnect(userId: string, clearIndex = false): Promise<void> {
     const runtime = this.sessions.get(userId);
     if (runtime) {
-      if (runtime.reconnectTimer) clearTimeout(runtime.reconnectTimer);
+      if (runtime.reconnectTimer) {
+        clearTimeout(runtime.reconnectTimer);
+        runtime.reconnectTimer = null;
+      }
       if (runtime.sock) {
         try {
+          runtime.sock.ev.removeAllListeners('connection.update');
           if (runtime.sock.authState?.creds?.registered) {
             await Promise.race([
               runtime.sock.logout(),
@@ -657,8 +783,11 @@ class WhatsAppSessionManager {
       runtime.sock = null;
       runtime.status = 'disconnected';
       runtime.pairingCode = null;
+      runtime.qrCode = null;
+      runtime.qrDataUrl = null;
+      runtime.qrUpdatedAtMs = null;
     }
-    this.wipeAuthFiles(userId);
+    await this.wipeAuthFiles(userId);
     if (clearIndex) {
       MediaIndex.clearUserIndex(userId);
     }
