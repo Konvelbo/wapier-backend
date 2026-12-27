@@ -8,6 +8,7 @@ import { classifyWhatsAppDocument, slugifyText } from '../services/ai/classifier
 import { Store } from '../services/db/store';
 import { cachePdfExtractedText, extractFullPdfTextFromBuffer } from '../services/study/studyService';
 import { isValidPdfBuffer } from '../services/whatsapp/mediaExtractor';
+import { SessionManager } from '../services/whatsapp/sessionManager';
 import {
   buildTranscript,
   forgetTranscript,
@@ -37,6 +38,7 @@ function serializeFileRecord(item: StoredFileRecord) {
     sourceName: item.sourceName,
     syncedToPhone: item.syncedToPhone,
     receivedAtMs: item.receivedAtMs,
+    createdAtMs: item.createdAtMs,
   };
 }
 
@@ -174,62 +176,16 @@ filesRouter.post('/import', async (req: AuthenticatedRequest, res: Response) => 
 
 /**
  * POST /api/files/reclassify
- * Reclasse intelligemment tous les PDF existants de l'utilisateur avec le nouveau moteur IA
- * (sépare les emplois du temps / programmes de la semaine, élimine les dossiers de groupe comme L1IST).
+ * Lance le reclassement IA en arrière-plan avec suivi en direct sur `GET /api/whatsapp/status`.
  */
-filesRouter.post('/reclassify', async (req: AuthenticatedRequest, res: Response) => {
+filesRouter.post('/reclassify', (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.userId!;
-    const pdfFiles = Store.listUserFiles(userId).filter(isPdfRecord);
-    let movedCount = 0;
-    const changes: Array<{ id: string; title: string; from: string; to: string }> = [];
-
-    for (const item of pdfFiles) {
-      const hasDiskFile = Boolean(item.tempPath && fs.existsSync(item.tempPath));
-      const buffer = hasDiskFile ? fs.readFileSync(item.tempPath) : Buffer.alloc(0);
-
-      const classification = await classifyWhatsAppDocument({
-        buffer,
-        mimeType: 'application/pdf',
-        isPdf: true,
-        originalFileName: `${item.cleanTitle || item.fileName}.pdf`,
-        caption: '',
-        sourceName: item.sourceName,
-        existingFolders: Store.listUserFolders(userId),
-      });
-
-      if (
-        !classification.ignore &&
-        classification.folderName &&
-        (classification.folderName !== item.folderName || classification.docType !== item.docType)
-      ) {
-        const previousFolder = item.folderName;
-        await Store.updateFileClassification(userId, item.id, {
-          folderName: classification.folderName,
-          docType: classification.docType,
-        });
-        if (classification.folderName !== previousFolder) {
-          movedCount++;
-          changes.push({
-            id: item.id,
-            title: item.cleanTitle,
-            from: previousFolder,
-            to: classification.folderName,
-          });
-        }
-      }
-    }
-
-    const updatedFiles = Store.listUserFiles(userId).filter(isPdfRecord);
-    const pdfFolderSet = new Set(updatedFiles.map((f) => f.folderName));
-    const folders = Store.listUserFolders(userId).filter((name) => pdfFolderSet.has(name));
-
+    const { total } = SessionManager.startReclassifyExisting(userId);
     res.json({
       ok: true,
-      total: pdfFiles.length,
-      movedCount,
-      changes,
-      folders,
+      total,
+      status: SessionManager.getStatus(userId),
     });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });

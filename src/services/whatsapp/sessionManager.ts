@@ -17,6 +17,7 @@ import QRCode from 'qrcode';
 import { ENV } from '../../config/env';
 import {
   MediaEnvelopeItem,
+  SortingFeedItem,
   SourceType,
   SyncDateFilter,
   SyncProgress,
@@ -117,8 +118,15 @@ class WhatsAppSessionManager {
           total: 0,
           classified: 0,
           ignored: 0,
+          skipped: 0,
+          failed: 0,
           lastFileTitle: null,
           mode: saved.liveMode ? 'live_from_date' : 'idle',
+          stage: 'idle',
+          startedAtMs: null,
+          completedAtMs: null,
+          selectedSources: [],
+          items: [],
         },
       };
       this.sessions.set(userId, runtime);
@@ -624,17 +632,50 @@ class WhatsAppSessionManager {
       throw new Error('Sélectionnez au moins un groupe ou un contact à trier.');
     }
 
+    const allSources = Store.listSources(userId);
+    const selectedSources = allSources
+      .filter((s) => s.isActive)
+      .map((s) => s.name);
+
     const envelopes = MediaIndex.filterBySourcesAndDates(userId, activeJids, filter);
+    const initialItems: SortingFeedItem[] = envelopes.slice(0, 80).map((env) => ({
+      id: env.messageId,
+      fileName: env.originalFileName,
+      cleanTitle: env.originalFileName.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' '),
+      sourceName: env.sourceName,
+      folderName: null,
+      docType: null,
+      status: 'queued',
+      reason: null,
+      sentAtMs: env.timestampMs,
+      sortedAtMs: null,
+    }));
+
+    const itemById = new Map<string, SortingFeedItem>();
+    for (const item of initialItems) {
+      itemById.set(item.id, item);
+    }
 
     runtime.progress = {
-      isRunning: true,
+      isRunning: envelopes.length > 0,
       processed: 0,
       total: envelopes.length,
       classified: 0,
       ignored: 0,
+      skipped: 0,
+      failed: 0,
       lastFileTitle: null,
       mode: filter.endDateMs === null ? 'live_from_date' : 'range_fixed',
+      stage: envelopes.length > 0 ? 'preparing' : 'done',
+      startedAtMs: Date.now(),
+      completedAtMs: envelopes.length > 0 ? null : Date.now(),
+      selectedSources,
+      items: initialItems,
     };
+
+    if (envelopes.length === 0) {
+      return { queued: 0 };
+    }
 
     void (async () => {
       let cursor = 0;
@@ -646,10 +687,18 @@ class WhatsAppSessionManager {
             if (runtime.status !== 'connected' || !runtime.sock) break;
             const currentIdx = cursor++;
             const env = envelopes[currentIdx];
+            const feedItem = itemById.get(env.messageId);
             try {
-              await this.processSingleEnvelope(userId, runtime, env);
+              await this.processSingleEnvelope(userId, runtime, env, feedItem);
             } catch (err) {
-              console.warn('[WhatsApp/Sync] Erreur traitement PDF :', (err as Error).message);
+              const errMsg = (err as Error).message || 'Erreur lors du tri';
+              console.warn('[WhatsApp/Sync] Erreur traitement PDF :', errMsg);
+              if (feedItem) {
+                feedItem.status = 'error';
+                feedItem.reason = errMsg;
+                feedItem.sortedAtMs = Date.now();
+              }
+              runtime.progress.failed = (runtime.progress.failed || 0) + 1;
             } finally {
               runtime.progress.processed += 1;
             }
@@ -657,21 +706,151 @@ class WhatsAppSessionManager {
         }),
       );
 
+      runtime.progress.stage = 'saving';
       await Store.flushAllPendingToD1();
+      runtime.progress.stage = 'done';
+      runtime.progress.completedAtMs = Date.now();
       runtime.progress.isRunning = false;
     })();
 
     return { queued: envelopes.length };
   }
 
+  public startReclassifyExisting(userId: string): { total: number } {
+    const runtime = this.getOrCreateRuntime(userId);
+    const pdfFiles = Store.listUserFiles(userId).filter(
+      (f) => f.mimeType.toLowerCase().includes('pdf') || f.fileName.toLowerCase().endsWith('.pdf'),
+    );
+
+    const uniqueSources = Array.from(new Set(pdfFiles.map((f) => f.sourceName).filter(Boolean)));
+    const feedItems: SortingFeedItem[] = pdfFiles.slice(0, 80).map((f) => ({
+      id: f.id,
+      fileName: f.fileName,
+      cleanTitle: f.cleanTitle || f.fileName,
+      sourceName: f.sourceName || 'WhatsApp',
+      folderName: f.folderName,
+      previousFolderName: f.folderName,
+      docType: f.docType,
+      status: 'queued',
+      reason: null,
+      sentAtMs: f.receivedAtMs,
+      sortedAtMs: null,
+      sizeBytes: f.sizeBytes,
+    }));
+
+    const itemById = new Map<string, SortingFeedItem>();
+    for (const item of feedItems) itemById.set(item.id, item);
+
+    runtime.progress = {
+      isRunning: pdfFiles.length > 0,
+      processed: 0,
+      total: pdfFiles.length,
+      classified: 0,
+      ignored: 0,
+      skipped: 0,
+      failed: 0,
+      lastFileTitle: null,
+      mode: 'reclassify',
+      stage: pdfFiles.length > 0 ? 'analyzing' : 'done',
+      startedAtMs: Date.now(),
+      completedAtMs: pdfFiles.length > 0 ? null : Date.now(),
+      selectedSources: uniqueSources.slice(0, 12),
+      items: feedItems,
+    };
+
+    if (pdfFiles.length === 0) {
+      return { total: 0 };
+    }
+
+    void (async () => {
+      for (const item of pdfFiles) {
+        const feedItem = itemById.get(item.id);
+        if (feedItem) feedItem.status = 'analyzing';
+        runtime.progress.stage = 'analyzing';
+        try {
+          const hasDiskFile = Boolean(item.tempPath && fs.existsSync(item.tempPath));
+          const buffer = hasDiskFile ? fs.readFileSync(item.tempPath) : Buffer.alloc(0);
+          const classification = await classifyWhatsAppDocument({
+            buffer,
+            mimeType: 'application/pdf',
+            isPdf: true,
+            originalFileName: `${item.cleanTitle || item.fileName}.pdf`,
+            caption: '',
+            sourceName: item.sourceName,
+            existingFolders: Store.listUserFolders(userId),
+          });
+
+          const now = Date.now();
+          if (
+            !classification.ignore &&
+            classification.folderName &&
+            (classification.folderName !== item.folderName || classification.docType !== item.docType)
+          ) {
+            await Store.updateFileClassification(userId, item.id, {
+              folderName: classification.folderName,
+              docType: classification.docType,
+            });
+            runtime.progress.classified += 1;
+            runtime.progress.lastFileTitle = item.cleanTitle;
+            if (feedItem) {
+              feedItem.folderName = classification.folderName;
+              feedItem.docType = classification.docType;
+              feedItem.status = 'classified';
+              feedItem.sortedAtMs = now;
+            }
+          } else {
+            runtime.progress.skipped = (runtime.progress.skipped || 0) + 1;
+            if (feedItem) {
+              feedItem.folderName = item.folderName;
+              feedItem.docType = item.docType;
+              feedItem.status = 'skipped';
+              feedItem.reason = 'Déjà dans le bon dossier';
+              feedItem.sortedAtMs = now;
+            }
+          }
+        } catch (err) {
+          runtime.progress.failed = (runtime.progress.failed || 0) + 1;
+          if (feedItem) {
+            feedItem.status = 'error';
+            feedItem.reason = (err as Error).message;
+            feedItem.sortedAtMs = Date.now();
+          }
+        } finally {
+          runtime.progress.processed += 1;
+        }
+      }
+
+      runtime.progress.stage = 'done';
+      runtime.progress.completedAtMs = Date.now();
+      runtime.progress.isRunning = false;
+    })();
+
+    return { total: pdfFiles.length };
+  }
+
   private async processSingleEnvelope(
     userId: string,
     runtime: UserRuntimeSession,
     env: MediaEnvelopeItem,
+    feedItem?: SortingFeedItem,
   ): Promise<void> {
     if (!runtime.sock || !env.isPdf) return;
 
     if (Store.isAlreadyProcessed(userId, env.messageId, env.preDownloadHash || null)) {
+      if (feedItem) {
+        const existing = Store.listUserFiles(userId).find(
+          (f) =>
+            f.waMessageId === env.messageId ||
+            (env.preDownloadHash && f.fileHash.includes(env.preDownloadHash)),
+        );
+        feedItem.status = 'skipped';
+        feedItem.folderName = existing?.folderName || null;
+        feedItem.docType = existing?.docType || null;
+        if (existing?.cleanTitle) feedItem.cleanTitle = existing.cleanTitle;
+        feedItem.reason = 'Déjà trié précédemment';
+        feedItem.sortedAtMs = existing?.createdAtMs || Date.now();
+      }
+      runtime.progress.skipped = (runtime.progress.skipped || 0) + 1;
       return;
     }
 
@@ -682,17 +861,44 @@ class WhatsAppSessionManager {
     this.inFlightLocks.add(lockKey);
 
     try {
+      if (feedItem) feedItem.status = 'downloading';
+      runtime.progress.stage = 'downloading';
+
       const rawMsg = MediaIndex.deserializeRawMessage(env);
       const buffer = await downloadMediaBufferSafe(rawMsg, runtime.sock);
-      if (!buffer || buffer.length === 0) return;
+      if (!buffer || buffer.length === 0) {
+        if (feedItem) {
+          feedItem.status = 'error';
+          feedItem.reason = 'Média WhatsApp expiré ou indisponible';
+          feedItem.sortedAtMs = Date.now();
+        }
+        runtime.progress.failed = (runtime.progress.failed || 0) + 1;
+        return;
+      }
 
       const md5Hash = crypto.createHash('md5').update(buffer).digest('hex');
       const combinedHash = env.preDownloadHash ? `${md5Hash}|${env.preDownloadHash}` : md5Hash;
 
       if (Store.isAlreadyProcessed(userId, env.messageId, combinedHash)) {
         Store.registerAdditionalHash(userId, combinedHash);
+        if (feedItem) {
+          const existing = Store.listUserFiles(userId).find((f) => f.fileHash.includes(md5Hash));
+          feedItem.status = 'skipped';
+          feedItem.folderName = existing?.folderName || null;
+          feedItem.docType = existing?.docType || null;
+          if (existing?.cleanTitle) feedItem.cleanTitle = existing.cleanTitle;
+          feedItem.reason = 'Doublon déjà enregistré';
+          feedItem.sortedAtMs = existing?.createdAtMs || Date.now();
+        }
+        runtime.progress.skipped = (runtime.progress.skipped || 0) + 1;
         return;
       }
+
+      if (feedItem) {
+        feedItem.status = 'analyzing';
+        feedItem.sizeBytes = buffer.length;
+      }
+      runtime.progress.stage = 'analyzing';
 
       const existingFolders = Store.listUserFolders(userId);
       const result = await classifyWhatsAppDocument({
@@ -708,6 +914,11 @@ class WhatsAppSessionManager {
       if (result.ignore) {
         await Store.markIgnored(userId, env.messageId, combinedHash, env.originalFileName, false);
         runtime.progress.ignored += 1;
+        if (feedItem) {
+          feedItem.status = 'ignored';
+          feedItem.reason = result.reason || 'Document non pertinent ignoré';
+          feedItem.sortedAtMs = Date.now();
+        }
         return;
       }
 
@@ -744,6 +955,14 @@ class WhatsAppSessionManager {
 
       runtime.progress.classified += 1;
       runtime.progress.lastFileTitle = finalFileName;
+      if (feedItem) {
+        feedItem.status = 'classified';
+        feedItem.cleanTitle = savedFile.cleanTitle;
+        feedItem.folderName = savedFile.folderName;
+        feedItem.docType = savedFile.docType;
+        feedItem.sortedAtMs = savedFile.createdAtMs;
+        feedItem.sizeBytes = savedFile.sizeBytes;
+      }
     } finally {
       this.inFlightLocks.delete(lockKey);
     }

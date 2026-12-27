@@ -22,14 +22,45 @@ export interface SyncDateFilter {
   endDateMs: number | null;
 }
 
+export type SortingItemStatus =
+  | 'queued'
+  | 'downloading'
+  | 'analyzing'
+  | 'classified'
+  | 'ignored'
+  | 'skipped'
+  | 'error';
+
+export interface SortingFeedItem {
+  id: string;
+  fileName: string;
+  cleanTitle: string;
+  sourceName: string;
+  folderName: string | null;
+  previousFolderName?: string | null;
+  docType: string | null;
+  status: SortingItemStatus;
+  reason?: string | null;
+  sentAtMs: number;
+  sortedAtMs: number | null;
+  sizeBytes?: number;
+}
+
 export interface SyncProgress {
   isRunning: boolean;
   processed: number;
   total: number;
   classified: number;
   ignored: number;
+  skipped?: number;
+  failed?: number;
   lastFileTitle: string | null;
-  mode: 'idle' | 'range_fixed' | 'live_from_date';
+  mode: 'idle' | 'range_fixed' | 'live_from_date' | 'reclassify';
+  stage?: 'idle' | 'preparing' | 'downloading' | 'analyzing' | 'saving' | 'done';
+  startedAtMs?: number | null;
+  completedAtMs?: number | null;
+  selectedSources?: string[];
+  items?: SortingFeedItem[];
 }
 
 export interface ClassificationResult {
