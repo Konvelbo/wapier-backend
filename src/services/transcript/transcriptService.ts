@@ -77,7 +77,7 @@ const MAX_OCR_BYTES = 15 * 1024 * 1024;
 const TRANSLATION_BATCH_SIZE = 8;
 const CACHE_MAX_ENTRIES = 60;
 
-const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'] as const;
+const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'] as const;
 const GROQ_MODEL = 'llama-3.3-70b-versatile';
 
 const LANGUAGE_NAMES: Record<TranscriptLanguage, string> = {
@@ -472,6 +472,12 @@ async function extractBaseTranscript(record: StoredFileRecord): Promise<BaseTran
       if (ocr.length > 0) {
         paragraphs = ocr;
         extraction = 'ocr';
+        const ocrJoined = ocr
+          .map((p) => (p.title ? `${p.title}\n${p.text}` : p.text))
+          .join('\n\n');
+        if (ocrJoined.trim().length >= 30) {
+          void cachePdfExtractedText(record.id, record.userId, ocrJoined).catch(() => {});
+        }
       }
     }
   } else {
