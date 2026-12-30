@@ -11,6 +11,11 @@ dotenv.config({ path: path.join(MOBILE_ROOT, '.env') });
 
 export const ENV = {
   PORT: parseInt(process.env.PORT || '4000', 10),
+  APP_VERSION: (process.env.APP_VERSION || '1.0.0').trim(),
+  GITHUB_RELEASES_REPO: (
+    process.env.GITHUB_RELEASES_REPO || 'Konvelbo/wapier-releases'
+  ).trim(),
+  GITHUB_TOKEN: (process.env.GITHUB_TOKEN || '').trim(),
   CLERK_PUBLISHABLE_KEY: (process.env.CLERK_PUBLISHABLE_KEY || '').trim(),
   CLERK_SECRET_KEY: (process.env.CLERK_SECRET_KEY || '').trim(),
   GEMINI_API_KEY: (process.env.GEMINI_API_KEY || '').trim(),

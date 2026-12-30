@@ -270,6 +270,21 @@ export const CloudflareD1 = {
       CREATE INDEX IF NOT EXISTS idx_wapier_study_user
       ON wapier_study_sessions(user_id, updated_at_ms DESC);
     `);
+
+    await CloudflareD1.query(`
+      CREATE TABLE IF NOT EXISTS wapier_app_releases (
+        tag_name TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        html_url TEXT NOT NULL,
+        apk_download_url TEXT,
+        apk_file_name TEXT,
+        apk_size_bytes INTEGER,
+        published_at_ms INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
   },
 
   async loadAllState(): Promise<{

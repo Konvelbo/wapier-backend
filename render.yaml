@@ -12,6 +12,8 @@ services:
         value: 10000
       - key: NODE_ENV
         value: production
+      - key: GITHUB_RELEASES_REPO
+        value: Konvelbo/wapier-releases
       - key: CLERK_PUBLISHABLE_KEY
         sync: false
       - key: CLERK_SECRET_KEY
