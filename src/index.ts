@@ -5,6 +5,7 @@ import { appRouter } from './routes/app.routes';
 import { authRouter } from './routes/auth.routes';
 import { filesRouter } from './routes/files.routes';
 import { studyRouter } from './routes/study.routes';
+import { ttsRouter } from './routes/tts.routes';
 import { whatsappRouter } from './routes/whatsapp.routes';
 import { CloudflareD1 } from './services/db/cloudflareD1';
 import { Store } from './services/db/store';
@@ -61,6 +62,7 @@ app.get('/', (_req, res) => {
       '/api/whatsapp',
       '/api/files',
       '/api/study',
+      '/api/tts',
     ],
   });
 });
@@ -78,6 +80,7 @@ app.get('/api/health', (_req, res) => {
     cloudflareD1Configured: CloudflareD1.isConfigured(),
     cloudflareD1Ready: Store.isInitialized(),
     studyEnabled: true,
+    neuralTtsEnabled: true,
   });
 });
 
@@ -86,6 +89,7 @@ app.use('/api/auth', authRouter);
 app.use('/api/whatsapp', whatsappRouter);
 app.use('/api/files', filesRouter);
 app.use('/api/study', studyRouter);
+app.use('/api/tts', ttsRouter);
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'Endpoint API introuvable.' });
