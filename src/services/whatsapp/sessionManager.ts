@@ -25,6 +25,7 @@ import {
 } from '../../types/models';
 import { classifyWhatsAppDocument, slugifyText } from '../ai/classifier';
 import { CloudflareD1 } from '../db/cloudflareD1';
+import { loadPdfBufferWithFallback, savePdfBlobToD1 } from '../db/pdfBlobStorage';
 import { Store } from '../db/store';
 import { cachePdfExtractedText, extractFullPdfTextFromBuffer } from '../study/studyService';
 import {
@@ -1002,8 +1003,8 @@ class WhatsAppSessionManager {
         if (feedItem) feedItem.status = 'analyzing';
         runtime.progress.stage = 'analyzing';
         try {
-          const hasDiskFile = Boolean(item.tempPath && fs.existsSync(item.tempPath));
-          const buffer = hasDiskFile ? fs.readFileSync(item.tempPath) : Buffer.alloc(0);
+          const restored = await loadPdfBufferWithFallback(item);
+          const buffer = restored || Buffer.alloc(0);
           const classification = await classifyWhatsAppDocument({
             buffer,
             mimeType: 'application/pdf',
@@ -1187,6 +1188,10 @@ class WhatsAppSessionManager {
         },
         { flushImmediate: false },
       );
+
+      void savePdfBlobToD1(savedFile.id, userId, buffer).catch((err) => {
+        console.warn('[WhatsApp/BlobD1] Sauvegarde binaire D1 échouée :', (err as Error).message);
+      });
 
       void extractFullPdfTextFromBuffer(buffer)
         .then((txt) => (txt ? cachePdfExtractedText(savedFile.id, userId, txt) : undefined))

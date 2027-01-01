@@ -4,6 +4,7 @@ import Groq from 'groq-sdk';
 
 import { ENV } from '../../config/env';
 import { StoredFileRecord } from '../../types/models';
+import { loadPdfBufferWithFallback } from '../db/pdfBlobStorage';
 import { cachePdfExtractedText, getCachedPdfText } from '../study/studyService';
 
 // `pdf-parse/lib/pdf-parse.js` évite le mode debug de l'index du paquet (lecture d'un PDF de test).
@@ -454,7 +455,17 @@ async function extractBaseTranscript(record: StoredFileRecord): Promise<BaseTran
   let paragraphs: RawParagraph[] = [];
   let extraction: TranscriptExtraction = 'text';
 
-  if (buffer) {
+  if (!buffer) {
+    // Repli rapide depuis le cache texte Cloudflare D1 avant de reconstruire tout le PDF binaire
+    const cachedText = await getCachedPdfText(record.id, record.userId);
+    if (cachedText) {
+      paragraphs = structureRawText(cachedText);
+    } else {
+      buffer = await loadPdfBufferWithFallback(record);
+    }
+  }
+
+  if (buffer && paragraphs.length === 0) {
     try {
       const parsed = await pdfParse(buffer, { max: MAX_PAGES_TO_PARSE });
       const rawText = String(parsed.text || '');
@@ -479,12 +490,6 @@ async function extractBaseTranscript(record: StoredFileRecord): Promise<BaseTran
           void cachePdfExtractedText(record.id, record.userId, ocrJoined).catch(() => {});
         }
       }
-    }
-  } else {
-    // Repli depuis le cache texte Cloudflare D1 (utile après un redémarrage du disque éphémère HF)
-    const cachedText = await getCachedPdfText(record.id, record.userId);
-    if (cachedText) {
-      paragraphs = structureRawText(cachedText);
     }
   }
 

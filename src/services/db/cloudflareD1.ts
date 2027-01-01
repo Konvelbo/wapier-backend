@@ -93,6 +93,10 @@ export const CloudflareD1 = {
           body: JSON.stringify({ sql, params }),
         });
 
+        if (res.status === 429 || res.status >= 500) {
+          throw new Error(`HTTP ${res.status} Cloudflare D1 transitoire`);
+        }
+
         const data = (await res.json()) as D1QueryResponse<T>;
         if (!data.success) {
           throw new Error(data.errors?.[0]?.message || 'Erreur API Cloudflare D1');
@@ -105,7 +109,9 @@ export const CloudflareD1 = {
           msg.includes('ECONNRESET') ||
           msg.includes('terminated') ||
           msg.includes('fetch failed') ||
-          msg.includes('ETIMEDOUT');
+          msg.includes('ETIMEDOUT') ||
+          msg.includes('HTTP 429') ||
+          msg.includes('HTTP 5');
 
         if (isTransient && attempt < maxRetries) {
           await new Promise((r) => setTimeout(r, 800 * attempt));
@@ -284,6 +290,23 @@ export const CloudflareD1 = {
         published_at_ms INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+    `);
+
+    await CloudflareD1.query(`
+      CREATE TABLE IF NOT EXISTS wapier_file_blobs (
+        file_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        total_chunks INTEGER NOT NULL,
+        data_base64 TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (file_id, chunk_index)
+      );
+    `);
+
+    await CloudflareD1.query(`
+      CREATE INDEX IF NOT EXISTS idx_wapier_file_blobs_user
+      ON wapier_file_blobs(user_id, file_id);
     `);
   },
 

@@ -913,8 +913,9 @@ class CloudflareBackedStore {
   }
 
   public listPendingDownloads(userId: string): StoredFileRecord[] {
+    const cloudReady = CloudflareD1.isConfigured();
     return this.listUserFiles(userId).filter(
-      (f) => !f.syncedToPhone && f.tempPath && fs.existsSync(f.tempPath),
+      (f) => !f.syncedToPhone && (cloudReady || (Boolean(f.tempPath) && fs.existsSync(f.tempPath))),
     );
   }
 
@@ -978,6 +979,14 @@ class CloudflareBackedStore {
         fileId,
         userId,
       ]);
+      await CloudflareD1.query(`DELETE FROM wapier_file_blobs WHERE file_id = ? AND user_id = ?;`, [
+        fileId,
+        userId,
+      ]).catch(() => {});
+      await CloudflareD1.query(`DELETE FROM wapier_pdf_texts WHERE file_id = ? AND user_id = ?;`, [
+        fileId,
+        userId,
+      ]).catch(() => {});
       if (!hasRemainingInFolder) {
         await CloudflareD1.query(
           `DELETE FROM wapier_folders WHERE user_id = ? AND folder_name = ?;`,

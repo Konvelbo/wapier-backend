@@ -5,6 +5,11 @@ import path from 'path';
 import { ENV } from '../config/env';
 import { AuthenticatedRequest, requireClerkUser } from '../middleware/clerkAuth';
 import { classifyWhatsAppDocument, slugifyText } from '../services/ai/classifier';
+import {
+  deletePdfBlobFromD1,
+  loadPdfBufferWithFallback,
+  savePdfBlobToD1,
+} from '../services/db/pdfBlobStorage';
 import { Store } from '../services/db/store';
 import { cachePdfExtractedText, extractFullPdfTextFromBuffer } from '../services/study/studyService';
 import { isValidPdfBuffer } from '../services/whatsapp/mediaExtractor';
@@ -164,6 +169,10 @@ filesRouter.post('/import', async (req: AuthenticatedRequest, res: Response) => 
       receivedAtMs: now,
     });
 
+    await savePdfBlobToD1(saved.id, userId, buffer).catch((err) => {
+      console.warn('[Files/Import] Sauvegarde binaire D1 échouée :', (err as Error).message);
+    });
+
     void extractFullPdfTextFromBuffer(buffer)
       .then((txt) => (txt ? cachePdfExtractedText(saved.id, userId, txt) : undefined))
       .catch(() => {});
@@ -261,19 +270,47 @@ filesRouter.patch('/settings', async (req: AuthenticatedRequest, res: Response) 
 /**
  * GET /api/files/:id/download
  * Transfère le contenu binaire du PDF classé vers le téléphone ou l'aperçu mobile.
+ * Restaure automatiquement le PDF depuis Cloudflare D1 (`wapier_file_blobs`) si le disque
+ * éphémère du relais a été réinitialisé (ex : Render ou changement de téléphone).
  */
-filesRouter.get('/:id/download', (req: AuthenticatedRequest, res: Response) => {
-  const userId = req.userId!;
-  const record = Store.getFileById(userId, String(req.params.id));
+filesRouter.get('/:id/download', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const record = Store.getFileById(userId, String(req.params.id));
 
-  if (!record || !isPdfRecord(record) || !record.tempPath || !fs.existsSync(record.tempPath)) {
-    res.status(404).json({ error: 'Fichier PDF introuvable sur le relais.' });
-    return;
+    if (!record || !isPdfRecord(record)) {
+      res.status(404).json({ error: 'Fichier PDF introuvable sur le relais.' });
+      return;
+    }
+
+    const safeFileName = record.fileName.replace(/["\r\n]/g, '_');
+
+    if (record.tempPath && fs.existsSync(record.tempPath)) {
+      const stat = fs.statSync(record.tempPath);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      fs.createReadStream(record.tempPath).pipe(res);
+      return;
+    }
+
+    const restoredBuffer = await loadPdfBufferWithFallback(record);
+    if (!restoredBuffer) {
+      res.status(404).json({
+        error: 'Fichier PDF introuvable sur le relais et non archivé dans le cloud.',
+      });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Length', String(restoredBuffer.length));
+    res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(restoredBuffer);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
   }
-
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `inline; filename="${record.fileName}"`);
-  fs.createReadStream(record.tempPath).pipe(res);
 });
 
 /**
@@ -319,6 +356,7 @@ filesRouter.delete('/:id', async (req: AuthenticatedRequest, res: Response) => {
       return;
     }
     forgetTranscript(String(req.params.id));
+    void deletePdfBlobFromD1(String(req.params.id), userId);
     res.json({ deleted: true });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
