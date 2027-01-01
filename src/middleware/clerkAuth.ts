@@ -37,6 +37,7 @@ export async function requireClerkUser(
 
     const payload = await verifyToken(token, {
       secretKey: ENV.CLERK_SECRET_KEY,
+      clockSkewInMs: 30_000,
     });
 
     if (!payload.sub) {
