@@ -7,8 +7,8 @@ import { AuthenticatedRequest, requireClerkUser } from '../middleware/clerkAuth'
 import { classifyWhatsAppDocument, slugifyText } from '../services/ai/classifier';
 import {
   deletePdfBlobFromD1,
-  loadPdfBufferWithFallback,
   savePdfBlobToD1,
+  streamPdfBlobFromD1ToResponse,
 } from '../services/db/pdfBlobStorage';
 import { Store } from '../services/db/store';
 import { cachePdfExtractedText, extractFullPdfTextFromBuffer } from '../services/study/studyService';
@@ -295,21 +295,16 @@ filesRouter.get('/:id/download', async (req: AuthenticatedRequest, res: Response
       return;
     }
 
-    const restoredBuffer = await loadPdfBufferWithFallback(record);
-    if (!restoredBuffer) {
+    const streamed = await streamPdfBlobFromD1ToResponse(record, res, safeFileName);
+    if (!streamed && !res.headersSent) {
       res.status(404).json({
         error: 'Fichier PDF introuvable sur le relais et non archivé dans le cloud.',
       });
-      return;
     }
-
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Length', String(restoredBuffer.length));
-    res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.send(restoredBuffer);
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    if (!res.headersSent) {
+      res.status(500).json({ error: (err as Error).message });
+    }
   }
 });
 

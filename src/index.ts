@@ -81,6 +81,7 @@ app.get('/api/health', (_req, res) => {
     cloudflareD1Ready: Store.isInitialized(),
     studyEnabled: true,
     neuralTtsEnabled: true,
+    pdfBlobStorageEnabled: true,
   });
 });
 

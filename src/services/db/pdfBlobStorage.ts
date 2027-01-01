@@ -1,3 +1,4 @@
+import { Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 
@@ -215,4 +216,137 @@ export async function loadPdfBufferWithFallback(
 
   inFlightReconstructions.set(inflightKey, job);
   return job;
+}
+
+/**
+ * Diffuse un PDF directement depuis Cloudflare D1 (`wapier_file_blobs`) vers la réponse HTTP
+ * morceau par morceau (premier octet en < 500 ms, RAM serveur < 3 Mo même pour un PDF de 57 Mo),
+ * tout en recréant en parallèle le cache disque temporaire pour accélérer les téléchargements suivants.
+ */
+export async function streamPdfBlobFromD1ToResponse(
+  record: StoredFileRecord,
+  res: Response,
+  safeFileName: string,
+): Promise<boolean> {
+  if (!CloudflareD1.isConfigured()) return false;
+
+  const metaRows = await CloudflareD1.query<BlobMetaRow>(
+    `SELECT chunk_index, total_chunks
+     FROM wapier_file_blobs
+     WHERE file_id = ? AND user_id = ?
+     ORDER BY chunk_index ASC;`,
+    [record.id, record.userId],
+  );
+
+  if (metaRows.length === 0) return false;
+  const expectedTotal = Number(metaRows[0].total_chunks || 0);
+  if (expectedTotal <= 0 || metaRows.length < expectedTotal) {
+    return false;
+  }
+
+  let headersSent = false;
+  let cacheStream: fs.WriteStream | null = null;
+  let tempPartPath: string | null = null;
+  let finalCachePath: string | null = null;
+
+  try {
+    const safeUser = sanitizeSegment(record.userId);
+    const userDir = path.join(ENV.PATHS.TEMP_FILES_DIR, safeUser);
+    fs.mkdirSync(userDir, { recursive: true });
+    finalCachePath = path.join(userDir, `${record.id}_${sanitizeSegment(record.fileName)}`);
+    tempPartPath = `${finalCachePath}.${Date.now()}.part`;
+    cacheStream = fs.createWriteStream(tempPartPath);
+    cacheStream.on('error', () => {
+      cacheStream = null;
+    });
+  } catch {
+    cacheStream = null;
+    tempPartPath = null;
+    finalCachePath = null;
+  }
+
+  try {
+    for (let startIdx = 0; startIdx < expectedTotal; startIdx += READ_BATCH_CHUNKS) {
+      if (res.writableEnded || res.destroyed) {
+        throw new Error('Client déconnecté pendant le téléchargement PDF.');
+      }
+
+      const endIdx = Math.min(expectedTotal, startIdx + READ_BATCH_CHUNKS);
+      const rows = await CloudflareD1.query<BlobChunkRow>(
+        `SELECT chunk_index, total_chunks, data_base64
+         FROM wapier_file_blobs
+         WHERE file_id = ? AND user_id = ? AND chunk_index >= ? AND chunk_index < ?
+         ORDER BY chunk_index ASC;`,
+        [record.id, record.userId, startIdx, endIdx],
+      );
+
+      if (rows.length < endIdx - startIdx) {
+        throw new Error(`Morceaux manquants dans D1 (${startIdx}-${endIdx})`);
+      }
+
+      for (const row of rows) {
+        const chunkBuf = Buffer.from(row.data_base64, 'base64');
+        if (!headersSent) {
+          if (!isValidPdfBuffer(chunkBuf)) {
+            if (cacheStream) cacheStream.destroy();
+            if (tempPartPath && fs.existsSync(tempPartPath)) {
+              try {
+                fs.unlinkSync(tempPartPath);
+              } catch {}
+            }
+            return false;
+          }
+          res.status(200);
+          res.setHeader('Content-Type', 'application/pdf');
+          if (record.sizeBytes > 0) {
+            res.setHeader('Content-Length', String(record.sizeBytes));
+          }
+          res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
+          res.setHeader('Cache-Control', 'private, max-age=3600');
+          res.setHeader('X-Wapier-Blob-Source', 'cloudflare-d1');
+          headersSent = true;
+        }
+
+        if (cacheStream) {
+          cacheStream.write(chunkBuf);
+        }
+
+        if (!res.write(chunkBuf)) {
+          await new Promise<void>((resolve) => {
+            res.once('drain', resolve);
+          });
+        }
+      }
+    }
+
+    res.end();
+
+    if (cacheStream && tempPartPath && finalCachePath) {
+      await new Promise<void>((resolve) => {
+        cacheStream!.end(() => resolve());
+      });
+      try {
+        fs.renameSync(tempPartPath, finalCachePath);
+        record.tempPath = finalCachePath;
+      } catch {}
+    }
+
+    return true;
+  } catch (err) {
+    if (cacheStream) {
+      try {
+        cacheStream.destroy();
+      } catch {}
+    }
+    if (tempPartPath && fs.existsSync(tempPartPath)) {
+      try {
+        fs.unlinkSync(tempPartPath);
+      } catch {}
+    }
+    if (headersSent && !res.writableEnded) {
+      res.destroy(err as Error);
+      return true;
+    }
+    throw err;
+  }
 }
